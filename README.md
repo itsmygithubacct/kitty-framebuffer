@@ -210,6 +210,12 @@ larger than `PTRDIFF_MAX` are rejected, and every buffer growth is verified, so
 oversized or hostile dimensions fail cleanly with `false` rather than attempting
 an impossible allocation or corrupting memory.
 
+Anything else an application writes to the terminal while frames are being
+presented must go through `kittyfb_write_control()`: a plain `write()` can land
+inside a graphics packet the presenter thread is sending. The call waits for the
+frame in flight, writes the bytes whole, and returns false for an inactive or
+failed session.
+
 ## Resize handling
 
 `kittyfb_check_resize()` re-reads the window size (a cheap ioctl; call it

@@ -2205,6 +2205,128 @@ test_pty_damage_serializes_with_presenter(void)
     return true;
 }
 
+typedef struct {
+    int fd;
+    int stop;
+    char *buffer;
+    size_t capacity;
+    size_t used;
+} wire_capture;
+
+static void *
+wire_capture_main(void *argument)
+{
+    wire_capture *capture = argument;
+
+    for (;;) {
+        struct pollfd descriptor = {capture->fd, POLLIN, 0};
+        int stopping = __atomic_load_n(&capture->stop, __ATOMIC_ACQUIRE);
+        int ready = poll(&descriptor, 1, 20);
+
+        if (ready > 0) {
+            char chunk[65536];
+            ssize_t count = read(capture->fd, chunk, sizeof(chunk));
+
+            if (count > 0) {
+                size_t room = capture->capacity - capture->used;
+                size_t take = (size_t)count < room ? (size_t)count : room;
+
+                memcpy(capture->buffer + capture->used, chunk, take);
+                capture->used += take;
+                continue;
+            }
+        }
+        if (stopping) {
+            return NULL;
+        }
+    }
+}
+
+/*
+ * Control writes from another thread land whole and between frames: no
+ * graphics packet holds an escape before its terminator, and every
+ * clipboard sequence is there intact.
+ */
+static bool
+test_pty_control_writes_between_frames(void)
+{
+    enum { FRAME_W = 96, FRAME_H = 64, ITERATIONS = 40 };
+    static const char control[] = "\x1b]52;c;Q29weSBtZQ==\x07";
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_session idle;
+    kittyfb_options options;
+    static uint8_t frame[(size_t)FRAME_W * FRAME_H * 4u];
+    static char buffer[16u << 20];
+    wire_capture capture = {0};
+    pthread_t reader;
+    size_t controls = 0u;
+    size_t packets = 0u;
+    size_t used = 0u;
+
+    kittyfb_session_init(&idle);
+    CHECK(!kittyfb_write_control(&idle, control, sizeof(control) - 1u));
+    CHECK(!kittyfb_write_control(NULL, control, 1u));
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    drain_descriptor(master);
+    CHECK(present_and_capture(&session, master, frame, FRAME_W, FRAME_H, 1u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(!kittyfb_write_control(&session, NULL, 1u));
+    CHECK(kittyfb_write_control(&session, control, 0u));
+
+    capture.fd = master;
+    capture.buffer = buffer;
+    capture.capacity = sizeof(buffer);
+    CHECK(pthread_create(&reader, NULL, wire_capture_main, &capture) == 0);
+    for (uint32_t iteration = 0u; iteration < ITERATIONS; ++iteration) {
+        fill_noise_frame(frame, FRAME_W, FRAME_H,
+                         UINT32_C(0x85ebca6b) ^ iteration);
+        CHECK(kittyfb_present(&session, frame, FRAME_W, FRAME_H));
+        CHECK(kittyfb_write_control(&session, control, sizeof(control) - 1u));
+    }
+    kittyfb_suspend(&session);
+    __atomic_store_n(&capture.stop, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_join(reader, NULL) == 0);
+    CHECK(capture.used < capture.capacity);
+
+    for (size_t at = 0u; at < capture.used; ++at) {
+        if (capture.used - at >= sizeof(control) - 1u &&
+            memcmp(buffer + at, control, sizeof(control) - 1u) == 0) {
+            controls++;
+            at += sizeof(control) - 2u;
+            continue;
+        }
+        if (capture.used - at >= 2u && buffer[at] == '\x1b' &&
+            buffer[at + 1u] == '_') {
+            size_t end = at + 2u;
+
+            while (end < capture.used && buffer[end] != '\x1b') {
+                end++;
+            }
+            /* The first escape after a packet starts must end it. */
+            CHECK(end + 1u < capture.used && buffer[end + 1u] == '\\');
+            packets++;
+            at = end + 1u;
+        }
+    }
+    CHECK(controls == ITERATIONS);
+    CHECK(packets >= 1u);
+    CHECK(!kittyfb_failed(&session));
+
+    kittyfb_stop(&session);
+    CHECK(!kittyfb_write_control(&session, control, sizeof(control) - 1u));
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    return true;
+}
+
 static bool
 test_pty_shm_transport(void)
 {
@@ -2592,6 +2714,8 @@ main(void)
         {"PTY damage rect handling", test_pty_damage_rect_handling},
         {"PTY damage serializes with presenter",
          test_pty_damage_serializes_with_presenter},
+        {"PTY control writes land between frames",
+         test_pty_control_writes_between_frames},
         {"PTY shm transport", test_pty_shm_transport},
         {"PTY shm saturation drops", test_pty_shm_saturation_drops},
         {"PTY shm publish failure rolls back",

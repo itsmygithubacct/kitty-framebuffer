@@ -674,6 +674,27 @@ int kittyfb_origin_y(const kittyfb_session *session)
     return session != NULL ? session->origin_y : 0;
 }
 
+bool kittyfb_write_control(kittyfb_session *session, const void *data,
+                           size_t size)
+{
+    bool ok;
+
+    if (session == NULL || (data == NULL && size != 0u)) {
+        return false;
+    }
+    /* The presenter holds output_lock for a frame's whole burst; taking it
+     * here puts these bytes between two bursts. */
+    pthread_mutex_lock(&session->output_lock);
+    pthread_mutex_lock(&session->frame_lock);
+    ok = session->active && !session->presenter_failed;
+    pthread_mutex_unlock(&session->frame_lock);
+    if (ok && size != 0u) {
+        ok = write_all(session, (const char *)data, size);
+    }
+    pthread_mutex_unlock(&session->output_lock);
+    return ok;
+}
+
 bool kittyfb_failed(const kittyfb_session *session)
 {
     bool failed;

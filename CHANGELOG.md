@@ -2,6 +2,9 @@
 
 ## 0.5.0 — Unreleased
 
+- Add `kittyfb_write_control()` so an application can write other escape
+  sequences (a clipboard copy, a mode change) while frames are presented; the
+  bytes go out whole, between the presenter's writes.
 - Add `kittyfb_present_scroll()` for retained-image shifts. Kilix terminals use
   overlapping same-frame replacement composition and patch the exposed strips;
   standard terminals and unsafe or uneconomical states retain the full-frame

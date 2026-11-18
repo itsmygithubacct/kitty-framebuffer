@@ -454,6 +454,16 @@ void kittyfb_stop(kittyfb_session *session);
  */
 void kittyfb_emergency_restore(kittyfb_session *session);
 
+/*
+ * Write other escape sequences to the terminal (a clipboard copy, a mode
+ * change) while frames are presented: the bytes go out whole, between the
+ * presenter's writes, never inside a frame or patch.  Blocks while a frame
+ * is being written.  False for an inactive or failed session, or when the
+ * terminal stops taking output; then none, or only part, was written.
+ */
+bool kittyfb_write_control(kittyfb_session *session, const void *data,
+                           size_t size);
+
 /* True once the presenter has latched a failure (the terminal stopped
  * consuming output, compression failed, or memory ran out); subsequent
  * kittyfb_present() calls return false.  Cleared by the next start. */
