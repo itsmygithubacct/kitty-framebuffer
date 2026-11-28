@@ -35,11 +35,13 @@ extern "C" {
  * How frame pixels reach the terminal.
  *
  * INLINE zlib-compresses and base64-encodes every frame into the escape
- * stream.  It works over ssh and through tmux, and it is the only choice
- * when the terminal does not share a filesystem with this process.  It
- * also costs a full compressed copy of every frame in terminal input:
- * photographic content compresses poorly, so a 640x360 frame is ~600 KB
- * of escape stream however fast the encoder is.
+ * stream.  It works over ssh, and it is the only choice when the terminal
+ * does not share a filesystem with this process.  Under tmux the graphics
+ * escapes are wrapped for passthrough (ESC P tmux ;, every ESC doubled,
+ * ESC \ at the end) and the picture is a Unicode placeholder grid, so a
+ * split pane keeps it.  KITTYFB_TMUX=0 turns that off and places the raw
+ * escapes at the cursor.  Photographic content compresses poorly, so a
+ * 640x360 frame is ~600 KB of escape stream however fast the encoder is.
  *
  * SHM writes pixels into a POSIX shared-memory object and sends only its
  * name (t=s).  The terminal unlinks the object once it has read it, which
@@ -215,9 +217,21 @@ typedef struct kittyfb_session {
     int shm_slot_count;
     bool shm_active;
 
-    /* prebuilt restore sequence for the async-signal path */
-    char emergency[224];
+    /* prebuilt restore sequence for the async-signal path.  When tmux
+     * passthrough is on, these bytes are already wrapped. */
+    char emergency[512];
     size_t emergency_length;
+
+    /* Set at start when the inline transport is running inside tmux and
+     * KITTYFB_TMUX is not 0.  Graphics escapes are wrapped; frames use one
+     * image id and a placeholder grid. */
+    bool tmux_passthrough;
+    char *wrap_buffer;
+    size_t wrap_capacity;
+    int placeholder_cols;
+    int placeholder_rows;
+    char placeholder_origin[32];
+    bool placeholder_grid_sent;
 } kittyfb_session;
 
 void kittyfb_options_init(kittyfb_options *options);

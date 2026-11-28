@@ -5,6 +5,11 @@
 - Add `kittyfb_write_control()` so an application can write other escape
   sequences (a clipboard copy, a mode change) while frames are presented; the
   bytes go out whole, between the presenter's writes.
+- Under tmux, wrap inline graphics escapes in the passthrough envelope and
+  place frames with Unicode placeholders (one image id; later frames replace
+  pixels and do not reprint the grid). `KITTYFB_TMUX=0` keeps the direct
+  cursor placement. The startup graphics query still completes when tmux
+  answers the device-attributes request itself.
 - Add `kittyfb_present_scroll()` for retained-image shifts. Kilix terminals use
   overlapping same-frame replacement composition and patch the exposed strips;
   standard terminals and unsafe or uneconomical states retain the full-frame

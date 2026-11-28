@@ -30,7 +30,7 @@ all: $(STATIC_LIB) $(SHARED_LIB) $(EXAMPLE_BIN)
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BUILD_DIR)/kitty_framebuffer.o: src/kitty_framebuffer.c include/kitty_framebuffer.h src/kitty_framebuffer_internal.h | $(BUILD_DIR)
+$(BUILD_DIR)/kitty_framebuffer.o: src/kitty_framebuffer.c include/kitty_framebuffer.h src/kitty_framebuffer_internal.h src/rowcolumn_diacritics.inc | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(STATIC_LIB): $(LIB_OBJS)

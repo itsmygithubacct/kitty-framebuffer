@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -2610,6 +2611,782 @@ test_shm_auto_declines_under_tmux(void)
     return true;
 }
 
+static const char placeholder_cell_utf8[] = "\xf4\x8e\xbb\xae";
+
+static size_t
+count_substring(const char *buffer, size_t size, const char *needle)
+{
+    size_t count = 0u;
+    size_t from = 0u;
+    size_t needle_size = strlen(needle);
+
+    while (from < size) {
+        size_t at = find_bytes(buffer + from, size - from, needle, needle_size);
+
+        if (at == SIZE_MAX) {
+            break;
+        }
+        count++;
+        from += at + needle_size;
+    }
+    return count;
+}
+
+static size_t
+count_placeholder_cells(const char *buffer, size_t size)
+{
+    size_t count = 0u;
+    size_t index = 0u;
+
+    while (index + 4u <= size) {
+        if (memcmp(buffer + index, placeholder_cell_utf8, 4u) == 0) {
+            count++;
+            index += 4u;
+        } else {
+            index++;
+        }
+    }
+    return count;
+}
+
+/* A graphics APC that is not sitting inside a doubled-ESC passthrough
+ * introducer. The wrapped form is ESC ESC _ G. */
+static bool
+graphics_apcs_are_wrapped(const char *buffer, size_t size)
+{
+    size_t index = 0u;
+    bool any = false;
+
+    while (index + 2u < size) {
+        if (buffer[index] == '\x1b' && buffer[index + 1u] == '_' &&
+            buffer[index + 2u] == 'G') {
+            if (index == 0u || buffer[index - 1u] != '\x1b') {
+                return false;
+            }
+            any = true;
+        }
+        index++;
+    }
+    return any;
+}
+
+static bool
+placeholder_is_off_origin(const char *buffer, size_t size)
+{
+    size_t at = find_bytes(buffer, size, placeholder_cell_utf8, 4u);
+    size_t index = 0u;
+    int row = 1;
+    int column = 1;
+
+    if (at == SIZE_MAX) {
+        return false;
+    }
+    while (index + 1u < at) {
+        if (buffer[index] == '\x1b' && buffer[index + 1u] == '[') {
+            size_t cursor = index + 2u;
+            int first = 0;
+            int second = 0;
+            bool saw_first = false;
+            bool saw_semi = false;
+
+            while (cursor < at && buffer[cursor] >= '0' &&
+                   buffer[cursor] <= '9') {
+                first = first * 10 + (buffer[cursor] - '0');
+                saw_first = true;
+                cursor++;
+            }
+            if (cursor < at && buffer[cursor] == ';') {
+                saw_semi = true;
+                cursor++;
+                while (cursor < at && buffer[cursor] >= '0' &&
+                       buffer[cursor] <= '9') {
+                    second = second * 10 + (buffer[cursor] - '0');
+                    cursor++;
+                }
+            }
+            if (cursor < at &&
+                (buffer[cursor] == 'H' || buffer[cursor] == 'f')) {
+                row = saw_first && first > 0 ? first : 1;
+                column = saw_semi && second > 0 ? second : 1;
+            }
+            index = cursor < at ? cursor + 1u : at;
+            continue;
+        }
+        index++;
+    }
+    return row != 1 || column != 1;
+}
+
+static void
+remember_env(const char *name, bool *had, char *preserved, size_t capacity)
+{
+    const char *value = getenv(name);
+
+    *had = value != NULL;
+    if (*had) {
+        (void)snprintf(preserved, capacity, "%s", value);
+    } else {
+        preserved[0] = '\0';
+    }
+}
+
+static bool
+restore_env(const char *name, bool had, const char *preserved)
+{
+    if (had) {
+        return setenv(name, preserved, 1) == 0;
+    }
+    return unsetenv(name) == 0;
+}
+
+static bool
+test_tmux_placeholders_and_wrapped_probe(void)
+{
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    struct winsize window;
+    static uint8_t frame[40 * 40 * 4];
+    static char buffer[65536];
+    size_t used;
+    bool had_tmux = false;
+    bool had_disable = false;
+    char preserved_tmux[256];
+    char preserved_disable[64];
+    static const char wrapped_probe[] =
+        "\x1bPtmux;\x1b\x1b_Gi=31,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\x1b\\\x1b\\"
+        "\x1b[c";
+    static const char first_cell[] =
+        "\x1b[38;2;0;0;1m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\xcc\x85";
+
+    remember_env("TMUX", &had_tmux, preserved_tmux, sizeof(preserved_tmux));
+    remember_env("KITTYFB_TMUX", &had_disable, preserved_disable,
+                 sizeof(preserved_disable));
+    CHECK(setenv("TMUX", "/tmp/kfb-not-a-server,1,0", 1) == 0);
+    CHECK(unsetenv("KITTYFB_TMUX") == 0);
+
+    CHECK(open_test_pty(&master, &slave, 40, 12, 400, 240, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    options.min_width = 20;
+    options.min_height = 20;
+    options.max_width = 40;
+    options.max_height = 40;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    CHECK(kittyfb_width(&session) == 40);
+    CHECK(kittyfb_height(&session) == 40);
+    CHECK(kittyfb_cell_width(&session) == 10);
+    CHECK(kittyfb_cell_height(&session) == 20);
+
+    used = read_available(master, buffer, sizeof(buffer));
+    CHECK(contains_bytes(buffer, used, wrapped_probe, strlen(wrapped_probe)));
+    CHECK(graphics_apcs_are_wrapped(buffer, used));
+    CHECK(contains_str(buffer, used, "\x1b[?1049h"));
+    CHECK(!contains_str(buffer, used, "\x1bPtmux;\x1b\x1b[?1049h"));
+
+    /* Application control writes retain their byte-for-byte contract. */
+    static const char control[] = "\x1b_Ga=q,i=42;AAAA\x1b\\";
+    CHECK(kittyfb_write_control(&session, control, sizeof(control) - 1u));
+    used = read_available(master, buffer, sizeof(buffer));
+    CHECK(used == sizeof(control) - 1u);
+    CHECK(memcmp(buffer, control, used) == 0);
+
+    CHECK(present_and_capture(&session, master, frame, 40, 40, 1u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(contains_str(buffer, used, "\x1b[5;19H"));
+    CHECK(contains_str(buffer, used, "U=1,c=4,r=2"));
+    CHECK(contains_str(buffer, used, "a=T,f=24,i=1,q=2,o=z,s=40,v=40"));
+    CHECK(!contains_str(buffer, used, "z=-1073741825"));
+    CHECK(contains_bytes(buffer, used, first_cell, sizeof(first_cell) - 1u));
+    CHECK(count_placeholder_cells(buffer, used) == 8u);
+    CHECK(graphics_apcs_are_wrapped(buffer, used));
+    CHECK(contains_str(buffer, used, "\x1b[39m"));
+    CHECK(find_bytes(buffer, used, placeholder_cell_utf8, 4u) <
+          find_bytes(buffer, used, "\x1b[?2026l", 8u));
+
+    CHECK(present_and_capture(&session, master, frame, 40, 40, 2u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(count_placeholder_cells(buffer, used) == 0u);
+    CHECK(contains_str(buffer, used, "a=f,i=1,r=1,X=1,q=2,f=24,o=z,x=0,y=0,s=40,v=40"));
+    CHECK(!contains_str(buffer, used, "U=1"));
+    CHECK(!contains_str(buffer, used, "z=-1073741825"));
+    CHECK(graphics_apcs_are_wrapped(buffer, used));
+
+    (void)memset(&window, 0, sizeof(window));
+    window.ws_col = 60;
+    window.ws_row = 12;
+    window.ws_xpixel = 600;
+    window.ws_ypixel = 240;
+    CHECK(ioctl(master, TIOCSWINSZ, &window) == 0);
+    kittyfb_notify_resize();
+    /* Pixel size stays inside the clamp, so the call reports no size change
+     * while still moving the origin and arming the next clear. */
+    CHECK(!kittyfb_check_resize(&session, NULL, NULL));
+    CHECK(present_and_capture(&session, master, frame, 40, 40, 3u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(starts_with(buffer, used, "\x1b[?2026h\x1b[2J\x1b[5;29H"));
+    CHECK(count_placeholder_cells(buffer, used) == 8u);
+    CHECK(contains_str(buffer, used, "a=f,i=1"));
+    CHECK(!contains_str(buffer, used, "U=1"));
+    CHECK(graphics_apcs_are_wrapped(buffer, used));
+
+    kittyfb_stop(&session);
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    CHECK(restore_env("TMUX", had_tmux, preserved_tmux));
+    CHECK(restore_env("KITTYFB_TMUX", had_disable, preserved_disable));
+    return true;
+}
+
+static bool
+test_tmux_disable_keeps_direct_placement(void)
+{
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    static uint8_t frame[32 * 16 * 4];
+    static char buffer[65536];
+    size_t used;
+    bool had_tmux = false;
+    bool had_disable = false;
+    char preserved_tmux[256];
+    char preserved_disable[64];
+
+    remember_env("TMUX", &had_tmux, preserved_tmux, sizeof(preserved_tmux));
+    remember_env("KITTYFB_TMUX", &had_disable, preserved_disable,
+                 sizeof(preserved_disable));
+    CHECK(setenv("TMUX", "/tmp/kfb-not-a-server,1,0", 1) == 0);
+    CHECK(setenv("KITTYFB_TMUX", "0", 1) == 0);
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    CHECK(kittyfb_active_transport(&session) == KITTYFB_TRANSPORT_INLINE);
+    used = read_available(master, buffer, sizeof(buffer));
+    CHECK(contains_str(buffer, used,
+                       "\x1b_Gi=31,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\\\x1b[c"));
+    CHECK(!contains_str(buffer, used, "\x1bPtmux;"));
+
+    CHECK(present_and_capture(&session, master, frame, 32, 16, 4u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(contains_str(buffer, used, "z=-1073741825"));
+    CHECK(!contains_str(buffer, used, "\x1bPtmux;"));
+    CHECK(!contains_str(buffer, used, "U=1"));
+    CHECK(count_placeholder_cells(buffer, used) == 0u);
+
+    kittyfb_stop(&session);
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    CHECK(restore_env("TMUX", had_tmux, preserved_tmux));
+    CHECK(restore_env("KITTYFB_TMUX", had_disable, preserved_disable));
+    return true;
+}
+
+typedef struct delayed_graphics_replier {
+    int master_fd;
+} delayed_graphics_replier;
+
+static void *
+delayed_graphics_replier_main(void *opaque)
+{
+    delayed_graphics_replier *replier = opaque;
+    struct pollfd descriptor = { replier->master_fd, POLLIN, 0 };
+    int ready;
+    static const char da_reply[] = "\x1b[?62;4c";
+    static const char graphics[] = "\x1b_Gi=31;OK\x1b\\";
+
+    do {
+        ready = poll(&descriptor, 1u, 3000);
+    } while (ready < 0 && errno == EINTR);
+    if (ready > 0) {
+        (void)write(replier->master_fd, da_reply, strlen(da_reply));
+        sleep_milliseconds(30);
+        (void)write(replier->master_fd, graphics, strlen(graphics));
+    }
+    return NULL;
+}
+
+static bool
+test_tmux_probe_survives_early_da(void)
+{
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    delayed_graphics_replier replier;
+    pthread_t thread;
+    int result;
+    bool had_tmux = false;
+    bool had_disable = false;
+    char preserved_tmux[256];
+    char preserved_disable[64];
+
+    remember_env("TMUX", &had_tmux, preserved_tmux, sizeof(preserved_tmux));
+    remember_env("KITTYFB_TMUX", &had_disable, preserved_disable,
+                 sizeof(preserved_disable));
+    CHECK(setenv("TMUX", "/tmp/kfb-not-a-server,1,0", 1) == 0);
+    CHECK(unsetenv("KITTYFB_TMUX") == 0);
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    replier.master_fd = master;
+    CHECK(pthread_create(&thread, NULL, delayed_graphics_replier_main,
+                         &replier) == 0);
+    result = kittyfb_start(&session, slave, slave, &options);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(result == 0);
+
+    kittyfb_stop(&session);
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    CHECK(restore_env("TMUX", had_tmux, preserved_tmux));
+    CHECK(restore_env("KITTYFB_TMUX", had_disable, preserved_disable));
+    return true;
+}
+
+static int
+run_argv(char *const argv[], char *captured, size_t captured_capacity)
+{
+    int pipes[2] = { -1, -1 };
+    pid_t pid;
+    int status = -1;
+
+    if (captured != NULL && captured_capacity > 0u) {
+        captured[0] = '\0';
+        if (pipe(pipes) != 0) {
+            return -1;
+        }
+    }
+    pid = fork();
+    if (pid < 0) {
+        if (pipes[0] >= 0) {
+            (void)close(pipes[0]);
+            (void)close(pipes[1]);
+        }
+        return -1;
+    }
+    if (pid == 0) {
+        if (pipes[1] >= 0) {
+            if (dup2(pipes[1], STDOUT_FILENO) < 0) {
+                _exit(127);
+            }
+            (void)close(pipes[0]);
+            (void)close(pipes[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pipes[1] >= 0) {
+        size_t filled = 0u;
+
+        (void)close(pipes[1]);
+        while (filled + 1u < captured_capacity) {
+            ssize_t count = read(pipes[0], captured + filled,
+                                 captured_capacity - 1u - filled);
+
+            if (count > 0) {
+                filled += (size_t)count;
+            } else if (count < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        captured[filled] = '\0';
+        (void)close(pipes[0]);
+    }
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status)) {
+        return -1;
+    }
+    return WEXITSTATUS(status);
+}
+
+static int
+run_tmux_driver(void)
+{
+    kittyfb_session session;
+    kittyfb_options options;
+    kittyfb_stats stats;
+    uint8_t *frame;
+    struct timespec start;
+    int width;
+    int height;
+    int rc = 0;
+    size_t pixels;
+
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    options.min_width = 16;
+    options.min_height = 16;
+    options.max_width = 1200;
+    options.max_height = 800;
+    options.probe_timeout_ms = 3000;
+    if (kittyfb_start(&session, STDIN_FILENO, STDOUT_FILENO, &options) != 0) {
+        return 2;
+    }
+    width = kittyfb_width(&session);
+    height = kittyfb_height(&session);
+    if (width <= 0 || height <= 0 || width > 1200 || height > 800) {
+        kittyfb_stop(&session);
+        return 3;
+    }
+    pixels = (size_t)width * (size_t)height;
+    frame = calloc(pixels, 4u);
+    if (frame == NULL) {
+        kittyfb_stop(&session);
+        return 4;
+    }
+    frame[0] = 20u;
+    frame[1] = 40u;
+    frame[2] = 60u;
+    frame[3] = 255u;
+    if (!kittyfb_present(&session, frame, width, height)) {
+        free(frame);
+        kittyfb_stop(&session);
+        return 5;
+    }
+    for (;;) {
+        kittyfb_get_stats(&session, &stats);
+        if (stats.frames_encoded >= 1u || stats.encode_failures != 0u) {
+            break;
+        }
+        sleep_milliseconds(10);
+    }
+    if (stats.encode_failures != 0u ||
+        !kittyfb_present(&session, frame, width, height)) {
+        free(frame);
+        kittyfb_stop(&session);
+        return 6;
+    }
+    for (;;) {
+        kittyfb_get_stats(&session, &stats);
+        if (stats.frames_encoded >= 2u || stats.encode_failures != 0u) {
+            break;
+        }
+        sleep_milliseconds(10);
+    }
+    if (stats.encode_failures != 0u ||
+        clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        free(frame);
+        kittyfb_stop(&session);
+        return 7;
+    }
+    for (;;) {
+        struct timespec now;
+        int resized_width = 0;
+        int resized_height = 0;
+        int previous_width = kittyfb_width(&session);
+        int previous_height = kittyfb_height(&session);
+        int previous_origin_x = kittyfb_origin_x(&session);
+        int previous_origin_y = kittyfb_origin_y(&session);
+        int next_width;
+        int next_height;
+        double elapsed;
+
+        (void)kittyfb_check_resize(&session, &resized_width, &resized_height);
+        next_width = kittyfb_width(&session);
+        next_height = kittyfb_height(&session);
+        if (next_width != previous_width || next_height != previous_height ||
+            kittyfb_origin_x(&session) != previous_origin_x ||
+            kittyfb_origin_y(&session) != previous_origin_y) {
+            uint8_t *next;
+
+            if (next_width <= 0 || next_height <= 0 ||
+                next_width > 1200 || next_height > 800) {
+                rc = 8;
+                break;
+            }
+            next = calloc((size_t)next_width * (size_t)next_height, 4u);
+            if (next == NULL) {
+                rc = 4;
+                break;
+            }
+            free(frame);
+            frame = next;
+            frame[0] = 20u;
+            frame[1] = 40u;
+            frame[2] = 60u;
+            frame[3] = 255u;
+            if (!kittyfb_present(&session, frame, next_width, next_height)) {
+                rc = 9;
+                break;
+            }
+            /* present() queues the frame. Stop before it is written would
+             * drop the placement the client is waiting to see. */
+            {
+                int64_t encode_deadline = monotonic_milliseconds() + 3000;
+
+                for (;;) {
+                    kittyfb_get_stats(&session, &stats);
+                    if (stats.frames_encoded >= 3u ||
+                        stats.encode_failures != 0u ||
+                        monotonic_milliseconds() >= encode_deadline) {
+                        break;
+                    }
+                    sleep_milliseconds(10);
+                }
+            }
+            if (stats.encode_failures != 0u || stats.frames_encoded < 3u) {
+                rc = 9;
+            }
+            break;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            rc = 7;
+            break;
+        }
+        elapsed = (double)(now.tv_sec - start.tv_sec) +
+            (double)(now.tv_nsec - start.tv_nsec) / 1000000000.0;
+        if (elapsed > 4.0) {
+            rc = 10;
+            break;
+        }
+        sleep_milliseconds(20);
+    }
+    free(frame);
+    kittyfb_stop(&session);
+    return rc;
+}
+
+static bool
+test_private_tmux_reprints_placeholders(void)
+{
+    char directory[] = "/tmp/kfb-tmux-XXXXXX";
+    char socket_path[PATH_MAX];
+    char config_path[PATH_MAX];
+    char self_path[PATH_MAX];
+    char pane_id[64];
+    char client_list[256];
+    char *capture = NULL;
+    const size_t capture_capacity = 1024u * 1024u;
+    FILE *config;
+    int master = -1;
+    int slave = -1;
+    pid_t attach_pid = -1;
+    bool server_started = false;
+    bool ok = false;
+    bool replied = false;
+    bool resized = false;
+    bool reprinted = false;
+    const char *why = "unset";
+    size_t used = 0u;
+    size_t placeholders_at_resize = 0u;
+    ssize_t self_length;
+    int64_t deadline;
+    /* tmux removes the passthrough envelope and forwards the graphics APC.
+     * The client therefore sees a plain ESC _ G, never the Ptmux prefix.
+     * An unwrapped write would have been swallowed and would not appear. */
+    static const char forwarded_query[] =
+        "\x1b_Gi=31,a=q,t=d,f=24,s=1,v=1;AAAA";
+
+    if (mkdtemp(directory) == NULL) {
+        return false;
+    }
+    CHECK(snprintf(socket_path, sizeof(socket_path), "%s/sock", directory) <
+          (int)sizeof(socket_path));
+    CHECK(snprintf(config_path, sizeof(config_path), "%s/tmux.conf",
+                   directory) < (int)sizeof(config_path));
+    self_length = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1u);
+    CHECK(self_length > 0);
+    self_path[self_length] = '\0';
+    config = fopen(config_path, "w");
+    CHECK(config != NULL);
+    CHECK(fputs("set -g allow-passthrough all\nset -g status off\n",
+                config) >= 0);
+    CHECK(fclose(config) == 0);
+
+    {
+        char *argv[] = {
+            "tmux", "-S", socket_path, "-f", config_path, "new-session",
+            "-d", "-s", "gfx", "-x", "100", "-y", "36", "sleep", "60", NULL
+        };
+        if (run_argv(argv, NULL, 0u) != 0) {
+            why = "new-session";
+            goto cleanup;
+        }
+    }
+    server_started = true;
+    if (!open_test_pty(&master, &slave, 100, 36, 0, 0, NULL)) {
+        why = "pty";
+        goto cleanup;
+    }
+    attach_pid = fork();
+    if (attach_pid < 0) {
+        why = "fork";
+        goto cleanup;
+    }
+    if (attach_pid == 0) {
+        if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0) < 0 ||
+            dup2(slave, STDIN_FILENO) < 0 ||
+            dup2(slave, STDOUT_FILENO) < 0 ||
+            dup2(slave, STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (slave > STDERR_FILENO) {
+            (void)close(slave);
+        }
+        /* The test harness uses TERM=dumb, which tmux refuses to attach. */
+        if (setenv("TERM", "xterm-256color", 1) != 0) {
+            _exit(127);
+        }
+        execlp("tmux", "tmux", "-S", socket_path, "attach", "-t", "gfx",
+               (char *)NULL);
+        _exit(127);
+    }
+    (void)close(slave);
+    slave = -1;
+
+    deadline = monotonic_milliseconds() + 2000;
+    client_list[0] = '\0';
+    while (monotonic_milliseconds() < deadline) {
+        char *argv[] = {
+            "tmux", "-S", socket_path, "list-clients", NULL
+        };
+
+        if (run_argv(argv, client_list, sizeof(client_list)) == 0 &&
+            client_list[0] != '\0') {
+            break;
+        }
+        sleep_milliseconds(20);
+    }
+    if (client_list[0] == '\0') {
+        why = "no client";
+        goto cleanup;
+    }
+
+    pane_id[0] = '\0';
+    {
+        char *argv[] = {
+            "tmux", "-S", socket_path, "split-window", "-v", "-l", "12",
+            "-t", "gfx", "-P", "-F", "#{pane_id}", self_path, "--tmux-driver",
+            NULL
+        };
+        if (run_argv(argv, pane_id, sizeof(pane_id)) != 0) {
+            why = "split";
+            goto cleanup;
+        }
+    }
+    {
+        size_t length = strlen(pane_id);
+
+        while (length > 0u &&
+               (pane_id[length - 1u] == '\n' || pane_id[length - 1u] == '\r')) {
+            pane_id[--length] = '\0';
+        }
+    }
+    if (pane_id[0] != '%') {
+        why = "pane id";
+        goto cleanup;
+    }
+
+    capture = malloc(capture_capacity);
+    if (capture == NULL) {
+        why = "malloc";
+        goto cleanup;
+    }
+    deadline = monotonic_milliseconds() + 12000;
+    while (monotonic_milliseconds() < deadline) {
+        struct pollfd descriptor = { master, POLLIN, 0 };
+        int ready = poll(&descriptor, 1u, 50);
+
+        if (ready > 0 && (descriptor.revents & POLLIN) != 0 &&
+            used + 1u < capture_capacity) {
+            used += read_available(master, capture + used,
+                                   capture_capacity - used);
+        }
+        if (!replied &&
+            contains_bytes(capture, used, forwarded_query,
+                           strlen(forwarded_query))) {
+            char *argv[] = {
+                "tmux", "-S", socket_path, "send-keys", "-t", pane_id, "-H",
+                "1b", "5f", "47", "69", "3d", "33", "31", "3b", "4f", "4b",
+                "1b", "5c", NULL
+            };
+            if (run_argv(argv, NULL, 0u) != 0) {
+                why = "send-keys";
+                goto cleanup;
+            }
+            replied = true;
+        }
+        if (replied && !resized &&
+            count_placeholder_cells(capture, used) > 0u &&
+            count_substring(capture, used, "U=1") >= 1u &&
+            contains_str(capture, used, "a=f,i=")) {
+            char *argv[] = {
+                "tmux", "-S", socket_path, "resize-pane", "-t", pane_id,
+                "-y", "8", NULL
+            };
+
+            /* A later U=1 is a new virtual placement. Redraws repeat the
+             * placeholder cells and do not repeat this command. */
+            placeholders_at_resize = count_substring(capture, used, "U=1");
+            if (run_argv(argv, NULL, 0u) != 0) {
+                why = "resize";
+                goto cleanup;
+            }
+            resized = true;
+        }
+        if (resized &&
+            count_substring(capture, used, "U=1") > placeholders_at_resize &&
+            count_placeholder_cells(capture, used) > 0u) {
+            reprinted = true;
+            break;
+        }
+    }
+
+    if (!replied || !resized || !reprinted ||
+        contains_str(capture, used, "Ptmux") ||
+        !contains_str(capture, used, "U=1") ||
+        !placeholder_is_off_origin(capture, used)) {
+        why = "assertions";
+        (void)fprintf(stderr,
+                      "private tmux: replied=%d resized=%d reprinted=%d "
+                      "placeholders=%zu at_resize=%zu used=%zu off_origin=%d\n",
+                      replied, resized, reprinted,
+                      capture == NULL ? 0u : count_placeholder_cells(capture, used),
+                      placeholders_at_resize, used,
+                      capture != NULL && placeholder_is_off_origin(capture, used));
+        goto cleanup;
+    }
+    ok = true;
+
+cleanup:
+    if (!ok) {
+        (void)fprintf(stderr, "private tmux failed: %s pane='%s' clients='%s'\n",
+                      why, pane_id, client_list);
+    }
+    if (server_started) {
+        char *argv[] = {
+            "tmux", "-S", socket_path, "kill-server", NULL
+        };
+        (void)run_argv(argv, NULL, 0u);
+    }
+    if (attach_pid > 0) {
+        (void)kill(attach_pid, SIGTERM);
+        (void)waitpid(attach_pid, NULL, 0);
+    }
+    if (master >= 0) {
+        (void)close(master);
+    }
+    if (slave >= 0) {
+        (void)close(slave);
+    }
+    free(capture);
+    (void)unlink(config_path);
+    (void)unlink(socket_path);
+    (void)rmdir(directory);
+    return ok;
+}
+
 static bool
 test_shm_reap_orphans(void)
 {
@@ -2673,8 +3450,13 @@ typedef struct test_case {
 } test_case;
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    if (argc > 1 && argv[1] != NULL &&
+        strcmp(argv[1], "--tmux-driver") == 0) {
+        return run_tmux_driver();
+    }
+
     static const test_case tests[] = {
         {"base64 encoding", test_base64_encoding},
         {"geometry derivation", test_geometry_derivation},
@@ -2721,6 +3503,13 @@ main(void)
         {"PTY shm publish failure rolls back",
          test_pty_shm_publish_failure_rolls_back},
         {"shm AUTO declines under tmux", test_shm_auto_declines_under_tmux},
+        {"tmux placeholders and wrapped probe",
+         test_tmux_placeholders_and_wrapped_probe},
+        {"tmux disable keeps direct placement",
+         test_tmux_disable_keeps_direct_placement},
+        {"tmux probe survives early DA", test_tmux_probe_survives_early_da},
+        {"private tmux reprints placeholders",
+         test_private_tmux_reprints_placeholders},
         {"shm reap orphans", test_shm_reap_orphans}
     };
     size_t passed = 0u;
@@ -2730,6 +3519,7 @@ main(void)
      * select different transports or bypass probes in a test process. */
     if (unsetenv("KITTYFB_TRANSPORT") != 0 ||
         unsetenv("KITTYFB_SKIP_PROBE") != 0 ||
+        unsetenv("KITTYFB_TMUX") != 0 ||
         unsetenv("KITTY_KILIX_RENDERING") != 0 || unsetenv("TMUX") != 0) {
         (void)perror("unsetenv");
         return 1;

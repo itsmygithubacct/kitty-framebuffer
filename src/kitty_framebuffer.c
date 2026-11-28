@@ -9,6 +9,11 @@
  * before the replacement finishes decoding.  Each frame is additionally
  * wrapped in a DEC 2026 synchronized update so it applies atomically.
  *
+ * Under tmux the inline path does not use that cursor placement. Graphics
+ * APCs are wrapped for passthrough and each frame is a Unicode placeholder
+ * grid on one image id, so a split pane keeps the picture. Later frames
+ * replace pixels under that id and do not reprint the cells.
+ *
  * Compression + base64 + the terminal write run on a presenter thread so
  * a slow-to-encode frame overlaps the caller's next frame instead of
  * stalling it; if the encoder is still busy when the next frame arrives,
@@ -472,8 +477,11 @@ grow_chars(char **buffer, size_t *capacity, size_t needed)
 #endif
 
 /* Cancellable, poll-based write loop for the non-blocking output fd.
- * Returns false when fenced, cancelled, stalled out, or on error. */
-static bool write_all(kittyfb_session *session, const char *data, size_t size)
+ * Returns false when fenced, cancelled, stalled out, or on error.
+ * Does not rewrite graphics escapes.  The emergency sequence is already
+ * in wire form and must use this path so a tmux envelope is not applied
+ * twice. */
+static bool write_raw(kittyfb_session *session, const char *data, size_t size)
 {
     size_t offset = 0;
     int stalled_polls = 0;
@@ -520,6 +528,100 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
         return false;
     }
     return true;
+}
+
+/* Wrap each Kitty graphics APC for tmux passthrough.  Other bytes, including
+ * the device-attributes request that follows a probe, are copied unchanged.
+ * ESC inside an APC is doubled.  A sequence that never closes is copied raw. */
+static bool wrap_graphics_apcs(
+    const char *data,
+    size_t size,
+    char *output,
+    size_t capacity,
+    size_t *written)
+{
+    size_t in = 0;
+    size_t out = 0;
+
+    if (written == NULL) {
+        return false;
+    }
+    while (in < size) {
+        if (in + 2 < size && data[in] == '\x1b' && data[in + 1] == '_' &&
+            data[in + 2] == 'G') {
+            size_t end = in;
+            bool closed = false;
+            while (end + 1 < size) {
+                if (data[end] == '\x1b' && data[end + 1] == '\\') {
+                    end += 2;
+                    closed = true;
+                    break;
+                }
+                end++;
+            }
+            if (!closed) {
+                break;
+            }
+            if (out + 7 > capacity) {
+                return false;
+            }
+            memcpy(output + out, "\x1bPtmux;", 7);
+            out += 7;
+            for (size_t at = in; at < end; ++at) {
+                if (data[at] == '\x1b') {
+                    if (out >= capacity) {
+                        return false;
+                    }
+                    output[out++] = '\x1b';
+                }
+                if (out >= capacity) {
+                    return false;
+                }
+                output[out++] = data[at];
+            }
+            if (out + 2 > capacity) {
+                return false;
+            }
+            output[out++] = '\x1b';
+            output[out++] = '\\';
+            in = end;
+            continue;
+        }
+        if (out >= capacity) {
+            return false;
+        }
+        output[out++] = data[in++];
+    }
+    while (in < size) {
+        if (out >= capacity) {
+            return false;
+        }
+        output[out++] = data[in++];
+    }
+    *written = out;
+    return true;
+}
+
+static bool write_all(kittyfb_session *session, const char *data, size_t size)
+{
+    size_t bound;
+    size_t wrapped;
+
+    if (!session->tmux_passthrough || size == 0) {
+        return write_raw(session, data, size);
+    }
+    if (size > (SIZE_MAX / 4u)) {
+        return false;
+    }
+    bound = size * 2u + 64u;
+    if (!grow_chars(&session->wrap_buffer, &session->wrap_capacity, bound)) {
+        return false;
+    }
+    if (!wrap_graphics_apcs(data, size, session->wrap_buffer,
+                            session->wrap_capacity, &wrapped)) {
+        return false;
+    }
+    return write_raw(session, session->wrap_buffer, wrapped);
 }
 
 static bool read_byte_timeout(int fd, unsigned char *byte, int timeout_ms)
@@ -689,7 +791,7 @@ bool kittyfb_write_control(kittyfb_session *session, const void *data,
     ok = session->active && !session->presenter_failed;
     pthread_mutex_unlock(&session->frame_lock);
     if (ok && size != 0u) {
-        ok = write_all(session, (const char *)data, size);
+        ok = write_raw(session, (const char *)data, size);
     }
     pthread_mutex_unlock(&session->output_lock);
     return ok;
@@ -1082,6 +1184,232 @@ static void pack_rgb(
     }
 }
 
+/* Kitty's row/column diacritics. Index 0 is U+0305, which the terminal
+ * reads as row or column 0. Values above U+FFFF need four UTF-8 bytes. */
+enum { KITTYFB_DIACRITIC_COUNT = 297 };
+#define KITTYFB_PLACEHOLDER_CHAR 0x10EEEEu
+
+static const uint32_t kittyfb_diacritics[KITTYFB_DIACRITIC_COUNT] = {
+#include "rowcolumn_diacritics.inc"
+};
+
+static size_t
+append_utf8(char *at, size_t remaining, uint32_t codepoint)
+{
+    unsigned char bytes[4];
+    size_t count = 0u;
+
+    if (codepoint <= 0x7fu) {
+        bytes[0] = (unsigned char)codepoint;
+        count = 1u;
+    } else if (codepoint <= 0x7ffu) {
+        bytes[0] = (unsigned char)(0xc0u | (codepoint >> 6));
+        bytes[1] = (unsigned char)(0x80u | (codepoint & 0x3fu));
+        count = 2u;
+    } else if (codepoint <= 0xffffu) {
+        bytes[0] = (unsigned char)(0xe0u | (codepoint >> 12));
+        bytes[1] = (unsigned char)(0x80u | ((codepoint >> 6) & 0x3fu));
+        bytes[2] = (unsigned char)(0x80u | (codepoint & 0x3fu));
+        count = 3u;
+    } else if (codepoint <= 0x10ffffu) {
+        bytes[0] = (unsigned char)(0xf0u | (codepoint >> 18));
+        bytes[1] = (unsigned char)(0x80u | ((codepoint >> 12) & 0x3fu));
+        bytes[2] = (unsigned char)(0x80u | ((codepoint >> 6) & 0x3fu));
+        bytes[3] = (unsigned char)(0x80u | (codepoint & 0x3fu));
+        count = 4u;
+    }
+    if (count == 0u || count > remaining) {
+        return 0u;
+    }
+    memcpy(at, bytes, count);
+    return count;
+}
+
+/* Virtual placement plus the placeholder grid tmux will move with the pane.
+ * The grid is ordinary text at the framebuffer origin. Graphics APCs in this
+ * buffer are still raw; write_all wraps those and leaves the cells alone.
+ * A same-size later frame passes reprint false and sends only an a=f replace. */
+static size_t
+build_placeholder_packet(
+    char *output,
+    size_t capacity,
+    const char *payload,
+    size_t payload_length,
+    int image_id,
+    int width,
+    int height,
+    int cols,
+    int rows,
+    const char *origin,
+    bool clear_first,
+    bool transmit_new,
+    bool delete_first,
+    bool reprint)
+{
+    char *at = output;
+    size_t remaining = capacity;
+    size_t offset = 0u;
+    bool first = true;
+    int printed;
+    unsigned red;
+    unsigned green;
+    unsigned blue;
+    unsigned id_high;
+
+    if (output == NULL || payload == NULL || payload_length == 0u ||
+        image_id <= 0 || width <= 0 || height <= 0 ||
+        cols <= 0 || rows <= 0 ||
+        cols >= KITTYFB_DIACRITIC_COUNT || rows >= KITTYFB_DIACRITIC_COUNT ||
+        (reprint && origin == NULL)) {
+        return 0u;
+    }
+
+    printed = snprintf(
+        at,
+        remaining,
+        "\x1b[?2026h%s%s",
+        clear_first ? "\x1b[2J" : "",
+        reprint ? origin : "");
+    if (printed < 0 || (size_t)printed >= remaining) {
+        return 0u;
+    }
+    at += printed;
+    remaining -= (size_t)printed;
+
+    if (delete_first) {
+        printed = snprintf(
+            at,
+            remaining,
+            "\x1b_Ga=d,d=I,i=%d,q=2\x1b\\",
+            image_id);
+        if (printed < 0 || (size_t)printed >= remaining) {
+            return 0u;
+        }
+        at += printed;
+        remaining -= (size_t)printed;
+    }
+
+    while (offset < payload_length) {
+        size_t count = payload_length - offset;
+        int more;
+
+        if (count > KITTYFB_CHUNK_SIZE) {
+            count = KITTYFB_CHUNK_SIZE;
+        }
+        more = offset + count < payload_length ? 1 : 0;
+        if (first) {
+            if (transmit_new) {
+                printed = snprintf(
+                    at,
+                    remaining,
+                    "\x1b_Ga=T,f=24,i=%d,q=2,o=z,s=%d,v=%d,U=1,c=%d,r=%d,m=%d;",
+                    image_id,
+                    width,
+                    height,
+                    cols,
+                    rows,
+                    more);
+            } else {
+                printed = snprintf(
+                    at,
+                    remaining,
+                    "\x1b_Ga=f,i=%d,r=1,X=1,q=2,f=24,o=z,x=0,y=0,s=%d,v=%d,m=%d;",
+                    image_id,
+                    width,
+                    height,
+                    more);
+            }
+            first = false;
+        } else if (transmit_new) {
+            printed = snprintf(at, remaining, "\x1b_Gm=%d;", more);
+        } else {
+            printed = snprintf(at, remaining, "\x1b_Ga=f,q=2,m=%d;", more);
+        }
+        if (printed < 0 || (size_t)printed >= remaining) {
+            return 0u;
+        }
+        at += printed;
+        remaining -= (size_t)printed;
+        if (count + 2u > remaining) {
+            return 0u;
+        }
+        memcpy(at, payload + offset, count);
+        at += count;
+        *at++ = '\x1b';
+        *at++ = '\\';
+        remaining -= count + 2u;
+        offset += count;
+    }
+
+    if (reprint) {
+        red = ((unsigned)image_id >> 16) & 255u;
+        green = ((unsigned)image_id >> 8) & 255u;
+        blue = (unsigned)image_id & 255u;
+        id_high = ((unsigned)image_id >> 24) & 255u;
+        printed = snprintf(
+            at, remaining, "\x1b[38;2;%u;%u;%um", red, green, blue);
+        if (printed < 0 || (size_t)printed >= remaining) {
+            return 0u;
+        }
+        at += printed;
+        remaining -= (size_t)printed;
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < cols; ++col) {
+                size_t wrote;
+
+                wrote = append_utf8(at, remaining, KITTYFB_PLACEHOLDER_CHAR);
+                if (wrote == 0u) {
+                    return 0u;
+                }
+                at += wrote;
+                remaining -= wrote;
+                wrote = append_utf8(
+                    at, remaining, kittyfb_diacritics[row]);
+                if (wrote == 0u) {
+                    return 0u;
+                }
+                at += wrote;
+                remaining -= wrote;
+                wrote = append_utf8(
+                    at, remaining, kittyfb_diacritics[col]);
+                if (wrote == 0u) {
+                    return 0u;
+                }
+                at += wrote;
+                remaining -= wrote;
+                wrote = append_utf8(
+                    at, remaining, kittyfb_diacritics[id_high]);
+                if (wrote == 0u) {
+                    return 0u;
+                }
+                at += wrote;
+                remaining -= wrote;
+            }
+            if (row + 1 < rows) {
+                if (remaining < 2u) {
+                    return 0u;
+                }
+                *at++ = '\n';
+                *at++ = '\r';
+                remaining -= 2u;
+            }
+        }
+        printed = snprintf(at, remaining, "\x1b[39m");
+        if (printed < 0 || (size_t)printed >= remaining) {
+            return 0u;
+        }
+        at += printed;
+        remaining -= (size_t)printed;
+    }
+
+    printed = snprintf(at, remaining, "\x1b[?2026l");
+    if (printed < 0 || (size_t)printed >= remaining) {
+        return 0u;
+    }
+    at += printed;
+    return (size_t)(at - output);
+}
+
 static bool encode_and_write(
     kittyfb_session *session,
     const uint8_t *rgba,
@@ -1089,6 +1417,8 @@ static bool encode_and_write(
     int height,
     const char *origin,
     bool clear_first,
+    int cell_width,
+    int cell_height,
     bool *dropped)
 {
     size_t rgba_length;
@@ -1139,6 +1469,28 @@ static bool encode_and_write(
         return false;
     }
     size_t packet_needed = base64_needed + chunk_count * 96u + 512u;
+    bool use_placeholders = false;
+    int placeholder_cols = 0;
+    int placeholder_rows = 0;
+    if (session->tmux_passthrough && cell_width > 0 && cell_height > 0) {
+        int64_t cols64 = ((int64_t)width + cell_width - 1) / cell_width;
+        int64_t rows64 = ((int64_t)height + cell_height - 1) / cell_height;
+        if (cols64 > 0 && cols64 < KITTYFB_DIACRITIC_COUNT &&
+            rows64 > 0 && rows64 < KITTYFB_DIACRITIC_COUNT) {
+            use_placeholders = true;
+            placeholder_cols = (int)cols64;
+            placeholder_rows = (int)rows64;
+        }
+    }
+    if (use_placeholders) {
+        size_t grid_bytes =
+            (size_t)placeholder_cols * (size_t)placeholder_rows * 16u +
+            (size_t)placeholder_rows * 32u + 128u;
+        if (packet_needed > SIZE_MAX - grid_bytes) {
+            return false;
+        }
+        packet_needed += grid_bytes;
+    }
     if (!grow_bytes(&session->z_buffer, &session->z_capacity, z_needed) ||
         !grow_chars(&session->b64_buffer, &session->b64_capacity,
                     base64_needed) ||
@@ -1158,25 +1510,53 @@ static bool encode_and_write(
         (size_t)z_length,
         session->b64_buffer);
 
-    /* Double buffer: transmit the new frame under the id NOT currently
-     * on screen, then delete the old id.  Inside a synchronized update
-     * the swap is atomic, so the screen never shows a half-drawn or
-     * blank state. */
-    int new_id = session->shown_image_id == session->options.image_id_a
+    /* Direct placement alternates two ids so a retransmit cannot blank the
+     * screen. Under tmux one id stays put: the first frame (and any cell-span
+     * change) creates the virtual placement, and later frames only replace
+     * its pixels. A span the diacritics cannot name falls back to the direct
+     * packet, which write_all still wraps. */
+    int new_id = session->options.image_id_a;
+    size_t packet_length;
+    bool reprint = false;
+    if (!use_placeholders) {
+        new_id = session->shown_image_id == session->options.image_id_a
                      ? session->options.image_id_b
                      : session->options.image_id_a;
-
-    size_t packet_length = kittyfb_build_packet(
-        session->packet_buffer,
-        session->packet_capacity,
-        session->b64_buffer,
-        base64_length,
-        new_id,
-        session->shown_image_id,
-        width,
-        height,
-        origin,
-        clear_first);
+        packet_length = kittyfb_build_packet(
+            session->packet_buffer,
+            session->packet_capacity,
+            session->b64_buffer,
+            base64_length,
+            new_id,
+            session->shown_image_id,
+            width,
+            height,
+            origin,
+            clear_first);
+    } else {
+        bool span_changed = session->placeholder_grid_sent &&
+            (placeholder_cols != session->placeholder_cols ||
+             placeholder_rows != session->placeholder_rows);
+        bool origin_changed = session->placeholder_grid_sent &&
+            strcmp(origin, session->placeholder_origin) != 0;
+        reprint = !session->placeholder_grid_sent || span_changed ||
+            origin_changed || clear_first;
+        packet_length = build_placeholder_packet(
+            session->packet_buffer,
+            session->packet_capacity,
+            session->b64_buffer,
+            base64_length,
+            session->options.image_id_a,
+            width,
+            height,
+            placeholder_cols,
+            placeholder_rows,
+            origin,
+            clear_first,
+            !session->placeholder_grid_sent || span_changed,
+            session->placeholder_grid_sent && span_changed,
+            reprint);
+    }
     if (packet_length == 0) {
         return false;
     }
@@ -1190,6 +1570,21 @@ static bool encode_and_write(
         return false;
     }
     session->shown_image_id = new_id;
+    if (use_placeholders && reprint) {
+        session->placeholder_cols = placeholder_cols;
+        session->placeholder_rows = placeholder_rows;
+        (void)snprintf(
+            session->placeholder_origin,
+            sizeof(session->placeholder_origin),
+            "%s",
+            origin);
+        session->placeholder_grid_sent = true;
+    } else if (session->tmux_passthrough && !use_placeholders) {
+        session->placeholder_cols = 0;
+        session->placeholder_rows = 0;
+        session->placeholder_origin[0] = '\0';
+        session->placeholder_grid_sent = false;
+    }
     return true;
 }
 
@@ -1241,6 +1636,8 @@ static void *presenter_main(void *opaque)
         int height = session->frame_height;
         char origin[sizeof(session->origin_sequence)];
         memcpy(origin, session->origin_sequence, sizeof(origin));
+        int cell_width = session->cell_width;
+        int cell_height = session->cell_height;
         bool clear_first = session->clear_pending;
         session->clear_pending = false;
         session->frame_pending = false;
@@ -1258,6 +1655,8 @@ static void *presenter_main(void *opaque)
             height,
             origin,
             clear_first,
+            cell_width,
+            cell_height,
             &dropped);
         pthread_mutex_unlock(&session->output_lock);
 
@@ -1337,6 +1736,8 @@ bool kittyfb_present(
             session->presenter_running = false;
             char origin[sizeof(session->origin_sequence)];
             memcpy(origin, session->origin_sequence, sizeof(origin));
+            int cell_width = session->cell_width;
+            int cell_height = session->cell_height;
             bool clear_first = session->clear_pending;
             session->clear_pending = false;
             session->stats.frames_presented++;
@@ -1345,7 +1746,8 @@ bool kittyfb_present(
             bool dropped = false;
             pthread_mutex_lock(&session->output_lock);
             bool encoded = encode_and_write(
-                session, rgba, width, height, origin, clear_first, &dropped);
+                session, rgba, width, height, origin, clear_first,
+                cell_width, cell_height, &dropped);
             pthread_mutex_unlock(&session->output_lock);
             pthread_mutex_lock(&session->frame_lock);
             if (encoded) {
@@ -1418,12 +1820,15 @@ static void presenter_shutdown(
         free(session->z_buffer);
         free(session->b64_buffer);
         free(session->packet_buffer);
+        free(session->wrap_buffer);
         session->rgb_buffer = NULL;
         session->z_buffer = NULL;
         session->b64_buffer = NULL;
         session->packet_buffer = NULL;
+        session->wrap_buffer = NULL;
         session->rgb_capacity = 0;
         session->z_capacity = 0;
+        session->wrap_capacity = 0;
         session->b64_capacity = 0;
         session->packet_capacity = 0;
     }
@@ -1484,7 +1889,14 @@ static probe_result probe_for_graphics(kittyfb_session *session)
         /* Give the first byte a generous window so a high-latency
          * connection to a fully capable terminal is not misjudged as
          * lacking graphics support; once bytes flow they arrive fast. */
-        int wait_ms = length == 0 ? session->options.probe_timeout_ms : 250;
+        /* tmux answers the device-attributes request itself, before the
+         * outer terminal's graphics reply arrives. A DA terminator is not
+         * completion in that mode, and the short inter-byte window would
+         * give up on the reply that is still in flight. */
+        int wait_ms = session->options.probe_timeout_ms;
+        if (!session->tmux_passthrough && length > 0u) {
+            wait_ms = 250;
+        }
         if (!read_byte_timeout(session->input_fd, &byte, wait_ms)) {
             break;
         }
@@ -1496,6 +1908,12 @@ static probe_result probe_for_graphics(kittyfb_session *session)
         /* primary DA reply terminator */
         if (byte == 'c' && strstr(response, "\x1b[?") != NULL) {
             da_complete = true;
+        }
+        if (session->tmux_passthrough) {
+            if (graphics) {
+                break;
+            }
+        } else if (da_complete) {
             break;
         }
     }
@@ -1566,21 +1984,30 @@ static void resolve_transport(kittyfb_session *session)
     }
 
     session->shm_active = false;
-    if (requested == KITTYFB_TRANSPORT_INLINE) {
-        return;
-    }
+    session->tmux_passthrough = false;
+
+    /* AUTO declines shared memory whenever TMUX is set, including when
+     * KITTYFB_TMUX=0 turns the passthrough wrapper off. An explicit SHM
+     * request still tries the ring and falls back to inline. */
+    bool inline_transport = requested == KITTYFB_TRANSPORT_INLINE;
     if (requested == KITTYFB_TRANSPORT_AUTO) {
         const char *tmux = getenv("TMUX");
         if (tmux != NULL && tmux[0] != '\0') {
-            return;
+            inline_transport = true;
         }
     }
-    if (shm_ring_create(session, session->options.shm_slots)) {
+    if (!inline_transport &&
+        shm_ring_create(session, session->options.shm_slots)) {
         session->shm_active = true;
     }
-    /* An explicit SHM request that cannot be honored falls back to
-     * inline rather than failing the start: a working picture beats a
-     * refused session, and kittyfb_active_transport() reports it. */
+    if (!session->shm_active) {
+        const char *tmux = getenv("TMUX");
+        const char *disable = getenv("KITTYFB_TMUX");
+        if (tmux != NULL && tmux[0] != '\0' &&
+            (disable == NULL || strcmp(disable, "0") != 0)) {
+            session->tmux_passthrough = true;
+        }
+    }
 }
 
 kittyfb_transport kittyfb_active_transport(const kittyfb_session *session)
@@ -1599,10 +2026,13 @@ static bool build_emergency_sequence(kittyfb_session *session)
      * rest of this restore.  The ST then closes any half-written APC,
      * and the second ?2026l covers the case where the first one was
      * consumed as APC payload.  Deletes target only this session's two
-     * image ids. */
+     * image ids.  When passthrough is on, the graphics APCs are wrapped
+     * here so the signal path's single write() is already wire form. */
+    char raw[400];
+    size_t wrapped = 0u;
     int printed = snprintf(
-        session->emergency,
-        sizeof(session->emergency),
+        raw,
+        sizeof(raw),
         "\x1b[?2026l\x1b\\"
         "\x1b_Ga=d,d=i,i=%d,q=2\x1b\\"
         "\x1b_Ga=d,d=i,i=%d,q=2\x1b\\"
@@ -1613,10 +2043,19 @@ static bool build_emergency_sequence(kittyfb_session *session)
             ? session->options.leave_sequence : "",
         session->options.hide_cursor ? "\x1b[?25h" : "",
         session->options.manage_alt_screen ? "\x1b[?1049l" : "");
-    if (printed < 0 || (size_t)printed >= sizeof(session->emergency)) {
+    if (printed < 0 || (size_t)printed >= sizeof(raw)) {
         return false;
     }
-    session->emergency_length = (size_t)printed;
+    if (!session->tmux_passthrough) {
+        memcpy(session->emergency, raw, (size_t)printed);
+        session->emergency_length = (size_t)printed;
+        return true;
+    }
+    if (!wrap_graphics_apcs(raw, (size_t)printed, session->emergency,
+                            sizeof(session->emergency), &wrapped)) {
+        return false;
+    }
+    session->emergency_length = wrapped;
     return true;
 }
 
@@ -1694,10 +2133,6 @@ int kittyfb_start(
         return -1;
     }
     set_geometry(session, &geometry);
-    if (!build_emergency_sequence(session)) {
-        errno = EOVERFLOW;
-        return -1;
-    }
 
     /* Reset every one-shot guard: a second start after stop must work,
      * and a latched claim or fence from the previous run must not
@@ -1714,14 +2149,26 @@ int kittyfb_start(
     session->termios_saved = false;
     session->winch_handler_installed = false;
     session->output_flags_saved = false;
+    session->tmux_passthrough = false;
+    session->placeholder_cols = 0;
+    session->placeholder_rows = 0;
+    session->placeholder_origin[0] = '\0';
+    session->placeholder_grid_sent = false;
     (void)memset(&session->stats, 0, sizeof(session->stats));
     winch_flag = 0;
 
     /* Rings are cheap metadata around potentially large in-flight mappings.
      * Re-resolve on every start so suspend does not pin tmpfs and changed
-     * transport options or environment are honored on resume. */
+     * transport options or environment are honored on resume. The emergency
+     * sequence is built after that decision so a tmux session stores the
+     * wrapped wire bytes the signal path writes once. */
     shm_ring_destroy(session);
     resolve_transport(session);
+    if (!build_emergency_sequence(session)) {
+        shm_ring_destroy(session);
+        errno = EOVERFLOW;
+        return -1;
+    }
 
     /* Non-blocking output: neither the presenter nor the async-signal
      * restore may ever hang on a stalled terminal connection. */
@@ -1802,7 +2249,7 @@ int kittyfb_start(
 fail:
     failure = errno;
     if (setup_started && session->emergency_length > 0) {
-        (void)write_all(session, session->emergency,
+        (void)write_raw(session, session->emergency,
                         session->emergency_length);
     }
     if (session->winch_handler_installed) {
@@ -1908,7 +2355,7 @@ static void restore_process_state(kittyfb_session *session)
 static void restore_terminal(kittyfb_session *session)
 {
     if (session->emergency_length > 0) {
-        (void)write_all(session, session->emergency,
+        (void)write_raw(session, session->emergency,
                         session->emergency_length);
     }
     restore_process_state(session);
@@ -1944,6 +2391,7 @@ void kittyfb_stop(kittyfb_session *session)
             session->z_buffer != NULL ||
             session->b64_buffer != NULL ||
             session->packet_buffer != NULL ||
+            session->wrap_buffer != NULL ||
             session->shm_slots != NULL;
         pthread_mutex_unlock(&session->frame_lock);
     }
