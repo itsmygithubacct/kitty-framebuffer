@@ -1428,13 +1428,18 @@ static void *presenter_main(void *opaque)
     return NULL;
 }
 
-bool kittyfb_present(
+/* *frame_dropped reports a frame accepted but never shown because every
+ * shared-memory slot was still terminal-owned. */
+static bool present_frame(
     kittyfb_session *session,
     const uint8_t *rgba,
     int width,
-    int height)
+    int height,
+    bool *frame_dropped)
 {
     size_t needed;
+
+    *frame_dropped = false;
 
     if (session == NULL || !session->active || rgba == NULL ||
         !frame_byte_count(width, height, &needed)) {
@@ -1490,6 +1495,7 @@ bool kittyfb_present(
                 session->stats.frames_presented++;
                 session->stats.frames_dropped++;
                 pthread_mutex_unlock(&session->frame_lock);
+                *frame_dropped = true;
                 return true;
             }
             session->stats.encode_failures++;
@@ -1543,6 +1549,17 @@ bool kittyfb_present(
     pthread_cond_signal(&session->frame_cond);
     pthread_mutex_unlock(&session->frame_lock);
     return true;
+}
+
+bool kittyfb_present(
+    kittyfb_session *session,
+    const uint8_t *rgba,
+    int width,
+    int height)
+{
+    bool dropped;
+
+    return present_frame(session, rgba, width, height, &dropped);
 }
 
 /* Join the presenter.  Suspension retains high-water buffers so a
@@ -1897,6 +1914,9 @@ int kittyfb_start(
     session->frame_pending = false;
     session->clear_pending = false;
     session->partial_output = false;
+    /* Start clears the screen: the retained comparison frame is no longer
+     * what is shown, so the first change-aware present must be full. */
+    session->changes_width = session->changes_height = 0;
     session->shown_image_id = session->options.image_id_b;
     session->termios_saved = false;
     session->winch_handler_installed = false;
@@ -2558,7 +2578,8 @@ static kittyfb_present_result present_damage_run(
     int height,
     const kittyfb_rect *rects,
     size_t rect_count,
-    bool wait)
+    bool wait,
+    bool *dropped)
 {
     kittyfb_rect clamped[KITTYFB_DAMAGE_MAX_RECTS];
     size_t usable = 0u;
@@ -2631,7 +2652,7 @@ static kittyfb_present_result present_damage_run(
         pthread_mutex_unlock(&session->frame_lock);
         pthread_mutex_unlock(&session->output_lock);
         pthread_mutex_unlock(&encode_lock);
-        return kittyfb_present(session, rgba, width, height)
+        return present_frame(session, rgba, width, height, dropped)
                    ? KITTYFB_PRESENT_OK
                    : KITTYFB_PRESENT_ERROR;
     }
@@ -2673,8 +2694,11 @@ bool kittyfb_present_damage(
     const kittyfb_rect *rects,
     size_t rect_count)
 {
+    bool dropped;
+
     return present_damage_run(session, rgba, width, height, rects,
-                              rect_count, true) == KITTYFB_PRESENT_OK;
+                              rect_count, true, &dropped) ==
+           KITTYFB_PRESENT_OK;
 }
 
 kittyfb_present_result kittyfb_try_present_damage(
@@ -2685,8 +2709,10 @@ kittyfb_present_result kittyfb_try_present_damage(
     const kittyfb_rect *rects,
     size_t rect_count)
 {
+    bool dropped;
+
     return present_damage_run(session, rgba, width, height, rects,
-                              rect_count, false);
+                              rect_count, false, &dropped);
 }
 
 #define KITTYFB_CHANGES_TILE 64
@@ -2787,6 +2813,7 @@ bool kittyfb_present_changes(
     size_t length;
     bool comparable;
     bool clearing;
+    bool dropped = false;
     bool ok;
 
     if (session == NULL || !session->active || rgba == NULL ||
@@ -2811,14 +2838,16 @@ bool kittyfb_present_changes(
             pthread_mutex_unlock(&session->frame_lock);
             return true;
         }
-        ok = kittyfb_present_damage(session, rgba, width, height,
-                                    rects, count);
+        ok = present_damage_run(session, rgba, width, height, rects, count,
+                                true, &dropped) == KITTYFB_PRESENT_OK;
     } else {
-        ok = kittyfb_present(session, rgba, width, height);
+        ok = present_frame(session, rgba, width, height, &dropped);
     }
 
+    /* A frame the ring dropped never reached the screen: leave no
+     * baseline, so the next call sends a full frame instead of a diff. */
     session->changes_width = session->changes_height = 0;
-    if (!ok || !grow_bytes(&session->changes_frame,
+    if (!ok || dropped || !grow_bytes(&session->changes_frame,
                            &session->changes_capacity, length)) {
         return ok;
     }

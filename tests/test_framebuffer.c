@@ -1902,6 +1902,109 @@ test_pty_present_changes(void)
     return true;
 }
 
+/* Start clears the screen, so the first change-aware present after a
+ * suspend/start cycle must be drawn even when its pixels are unchanged. */
+static bool
+test_pty_present_changes_after_restart(void)
+{
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    kittyfb_stats stats;
+    static uint8_t frame[64u * 64u * 4u];
+    static char buffer[65536];
+    size_t used = 0u;
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.probe_graphics = false;
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    drain_descriptor(master);
+    CHECK(kittyfb_present_changes(&session, frame, 64, 64));
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wait_for_encoded_frames(&session, 1u));
+
+    kittyfb_suspend(&session);
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    drain_descriptor(master);
+    CHECK(kittyfb_present_changes(&session, frame, 64, 64));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "a=T"));
+    kittyfb_get_stats(&session, &stats);
+    CHECK(stats.changes_skipped == 0u);
+
+    kittyfb_stop(&session);
+    (void)close(master);
+    (void)close(slave);
+    return true;
+}
+
+/* A frame the saturated ring dropped never reached the screen; once the
+ * terminal catches up, submitting it again must send it, not skip it. */
+static bool
+test_pty_present_changes_retries_dropped_frame(void)
+{
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    kittyfb_stats stats;
+    static uint8_t frame[64u * 64u * 4u];
+    static char buffer[65536];
+    char name[128];
+    size_t used = 0u;
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.probe_graphics = false;
+    options.transport = KITTYFB_TRANSPORT_SHM;
+    options.shm_slots = 1;
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    if (kittyfb_active_transport(&session) != KITTYFB_TRANSPORT_SHM) {
+        (void)fprintf(stderr,
+                      "  SKIPPED: shared memory unavailable in this "
+                      "environment\n");
+        kittyfb_stop(&session);
+        (void)close(master);
+        (void)close(slave);
+        return true;
+    }
+    drain_descriptor(master);
+    CHECK(kittyfb_present_changes(&session, frame, 64, 64));
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wait_for_encoded_frames(&session, 1u));
+    CHECK(extract_shm_name(buffer, used, name, sizeof(name)));
+
+    /* The only slot is still unread: this whole-tile change is dropped. */
+    frame[0] = 230u;
+    CHECK(kittyfb_present_changes(&session, frame, 64, 64));
+    CHECK(wait_for_dropped_frames(&session, 1u));
+    CHECK(pty_is_quiet(master));
+
+    /* The terminal consumes the first frame; the retry must go out. */
+    CHECK(shm_unlink(name) == 0);
+    CHECK(kittyfb_present_changes(&session, frame, 64, 64));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wait_for_encoded_frames(&session, 2u));
+    kittyfb_get_stats(&session, &stats);
+    CHECK(stats.changes_skipped == 0u);
+
+    kittyfb_stop(&session);
+    (void)close(master);
+    (void)close(slave);
+    return true;
+}
+
 /* Kitty requires every continuation chunk of animation frame data to repeat
  * a=f, while allowing only a=f, m, and optional q. A one-chunk edit cannot
  * catch either omission of a=f or an illegal repeated image id. */
@@ -2981,6 +3084,10 @@ main(void)
          test_pty_damage_serializes_with_presenter},
         {"PTY shm transport", test_pty_shm_transport},
         {"PTY shm saturation drops", test_pty_shm_saturation_drops},
+        {"PTY present changes after restart",
+         test_pty_present_changes_after_restart},
+        {"PTY present changes retries dropped frame",
+         test_pty_present_changes_retries_dropped_frame},
         {"PTY shm publish failure rolls back",
          test_pty_shm_publish_failure_rolls_back},
         {"shm AUTO declines under tmux", test_shm_auto_declines_under_tmux},
