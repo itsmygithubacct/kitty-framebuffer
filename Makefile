@@ -51,6 +51,7 @@ $(BENCH_BIN): benchmarks/bench_framebuffer.c $(STATIC_LIB) | $(BUILD_DIR)
 
 test: $(TEST_BIN)
 	$(TEST_BIN)
+	@if command -v tmux >/dev/null; then $(CC) $(CPPFLAGS) $(CFLAGS) tests/tmux_pane.c $(STATIC_LIB) $(LDLIBS) -o $(BUILD_DIR)/tmux-pane && python3 tests/test_tmux.py $(BUILD_DIR)/tmux-pane; fi
 
 benchmark: $(BENCH_BIN)
 	$(BENCH_BIN)

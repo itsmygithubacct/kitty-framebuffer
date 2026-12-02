@@ -16,6 +16,8 @@ How the pixels travel is a choice, and it matters more than it sounds.
   works anywhere - over ssh, through tmux - and it is the only choice
   when the terminal does not share this process's memory.
 
+Inside tmux, enable `allow-passthrough` so the outer terminal receives the graphics commands.
+
 Inline costs a compressed copy of every frame in terminal input, and
 photographic content barely compresses: a 640x360 camera frame measured
 66% of its raw size after zlib, or ~600 KB of escape stream per frame

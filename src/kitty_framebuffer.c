@@ -473,7 +473,7 @@ grow_chars(char **buffer, size_t *capacity, size_t needed)
 
 /* Cancellable, poll-based write loop for the non-blocking output fd.
  * Returns false when fenced, cancelled, stalled out, or on error. */
-static bool write_all(kittyfb_session *session, const char *data, size_t size)
+static bool write_raw(kittyfb_session *session, const char *data, size_t size)
 {
     size_t offset = 0;
     int stalled_polls = 0;
@@ -520,6 +520,28 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
         return false;
     }
     return true;
+}
+
+/* tmux consumes bare graphics commands. Forward each complete APC through
+ * its passthrough envelope, keeping ordinary terminal controls local. */
+static bool write_all(kittyfb_session *session, const char *data, size_t size)
+{
+    const char *tmux = getenv("TMUX");
+    if (tmux == NULL || *tmux == '\0') return write_raw(session, data, size);
+    size_t start = 0;
+    for (size_t i = 0; i + 2 < size; ++i) {
+        if (memcmp(data + i, "\x1b_G", 3) != 0) continue;
+        size_t end = i + 3;
+        while (end + 1 < size && memcmp(data + end, "\x1b\\", 2) != 0) ++end;
+        if (end + 1 >= size) break;
+        if (!write_raw(session, data + start, i - start) ||
+            !write_raw(session, "\x1bPtmux;\x1b", 8) ||
+            !write_raw(session, data + i, end - i) ||
+            !write_raw(session, "\x1b\x1b\\\x1b\\", 5)) return false;
+        start = end + 2;
+        i = start - 1;
+    }
+    return write_raw(session, data + start, size - start);
 }
 
 static bool read_byte_timeout(int fd, unsigned char *byte, int timeout_ms)
