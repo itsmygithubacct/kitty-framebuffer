@@ -2022,6 +2022,11 @@ fail:
         session->output_flags_saved = false;
     }
     shm_ring_destroy(session);
+    /* The descriptors go back to the caller, who may close or reuse them:
+     * a later emergency restore must not write to them. */
+    session->emergency_length = 0;
+    session->input_fd = -1;
+    session->output_fd = -1;
     errno = failure;
     return -1;
 }
