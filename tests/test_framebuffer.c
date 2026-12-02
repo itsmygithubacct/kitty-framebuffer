@@ -1791,6 +1791,101 @@ test_pty_damage_patches_in_place(void)
     return true;
 }
 
+static bool
+pty_is_quiet(int master)
+{
+    struct pollfd pfd = {master, POLLIN, 0};
+
+    return poll(&pfd, 1, 150) == 0;
+}
+
+/*
+ * kittyfb_present_changes() works out the damage itself: nothing for an
+ * identical frame, a patch of the changed tiles, and a full frame whenever
+ * something else presented in between.
+ */
+static bool
+test_pty_present_changes(void)
+{
+    enum { FRAME_W = 640, FRAME_H = 896 };
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    kittyfb_stats stats;
+    static uint8_t frame[(size_t)FRAME_W * FRAME_H * 4u];
+    static char buffer[8u << 20];
+    size_t used = 0u;
+
+    CHECK(open_test_pty(&master, &slave, 200, 60, 1800, 1080, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    drain_descriptor(master);
+
+    /* The first frame goes out whole.  Plain frames compress to almost
+     * nothing, so the fake terminal is never the bottleneck. */
+    (void)memset(frame, 0x20, sizeof(frame));
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "a=T"));
+    drain_descriptor(master);
+
+    /* The same frame again writes nothing. */
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    CHECK(pty_is_quiet(master));
+    kittyfb_get_stats(&session, &stats);
+    CHECK(stats.changes_skipped == 1u);
+
+    /* One changed pixel sends its tile, in place. */
+    frame[((size_t)70 * FRAME_W + 70) * 4u] ^= 0xffu;
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "a=f"));
+    CHECK(wire_has(buffer, used, "x=64"));
+    CHECK(wire_has(buffer, used, "y=64"));
+    CHECK(wire_has(buffer, used, "s=64"));
+    CHECK(wire_has(buffer, used, "v=64"));
+    CHECK(!wire_has(buffer, used, "a=T"));
+
+    /* Scattered changes, more runs than a damage present takes, still
+     * arrive (merged into spans), and the next identical frame is quiet. */
+    for (int ty = 0; ty < FRAME_H / 64; ++ty) {
+        for (int tx = (ty & 1); tx < FRAME_W / 64; tx += 2) {
+            frame[((size_t)(ty * 64 + 1) * FRAME_W + (size_t)(tx * 64 + 1)) * 4u] ^= 0x55u;
+        }
+    }
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    drain_descriptor(master);
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    CHECK(pty_is_quiet(master));
+
+    /* Another present in between: the copy is stale, so a full frame. */
+    (void)memset(frame, 0x40, sizeof(frame));
+    CHECK(kittyfb_present(&session, frame, FRAME_W, FRAME_H));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "a=T"));
+
+    kittyfb_stop(&session);
+    (void)close(master);
+    (void)close(slave);
+    return true;
+}
+
 /* Kitty requires every continuation chunk of animation frame data to repeat
  * a=f, while allowing only a=f, m, and optional q. A one-chunk edit cannot
  * catch either omission of a=f or an illegal repeated image id. */
@@ -2840,6 +2935,7 @@ main(void)
         {"PTY frames and patches from two threads",
          test_pty_frames_and_patches_from_two_threads},
         {"PTY damage patches in place", test_pty_damage_patches_in_place},
+        {"PTY present changes", test_pty_present_changes},
         {"PTY damage multichunk protocol",
          test_pty_damage_multichunk_protocol},
         {"PTY patch burst wire sequence",
