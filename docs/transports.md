@@ -73,7 +73,11 @@ yet, when a full frame is pending or in flight, when a resize clear is pending,
 when the displayed image has different dimensions, or when the damage is too
 large or scattered for patches to pay. A frame initially delivered through
 shared memory can still receive inline frame edits, so local sessions retain
-the cheap full-frame transport without giving up small updates. Overlapping and
+the cheap full-frame transport without giving up small updates. "Too large"
+depends on the transport: inline, patches pay up to 35% of the frame; with
+shared memory active, a full frame costs the caller only one copy into a slot
+while every patch is still compressed, encoded and written on the calling
+thread, so damage over 2.5% of the frame goes out as a shared-memory frame. Overlapping and
 adjacent rectangles are coalesced when their bounding rectangle sends no extra
 pixels. That fallback is the point: a caller can use the function
 unconditionally instead of reasoning about when it helps.

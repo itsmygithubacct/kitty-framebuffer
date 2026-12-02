@@ -2316,7 +2316,9 @@ test_pty_shm_frame_accepts_inline_damage(void)
     static char buffer[262144];
     char shm_name[128];
     size_t used = 0u;
-    kittyfb_rect rect = {8, 4, 20, 12};
+    /* 48 of 3,072 pixels: a cursor-sized edit, under the shared-memory
+     * patch budget, so it stays a patch. */
+    kittyfb_rect rect = {8, 4, 14, 12};
 
     CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
     kittyfb_session_init(&session);
@@ -2352,6 +2354,87 @@ test_pty_shm_frame_accepts_inline_damage(void)
     kittyfb_get_stats(&session, &stats);
     CHECK(stats.damage_presents == 1u);
     CHECK(stats.damage_fallbacks == 0u);
+
+    kittyfb_stop(&session);
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    return true;
+}
+
+/*
+ * With shared memory active a full frame costs the caller one copy into a
+ * slot, while a patch is still packed, compressed, base64-encoded and
+ * written through the PTY on the calling thread.  Damage well under the
+ * inline budget but over the shared-memory one must go out as a t=s frame,
+ * not as a burst of a=f packets; a small edit in the same session must
+ * still patch.
+ */
+static bool
+test_pty_shm_large_damage_sends_shared_frame(void)
+{
+    enum { FRAME_W = 64, FRAME_H = 48 };
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    kittyfb_stats stats;
+    static uint8_t frame[(size_t)FRAME_W * FRAME_H * 4u];
+    static char buffer[262144];
+    char shm_name[128];
+    size_t used = 0u;
+    /* 512 of 3,072 pixels (17%): under the 35% inline budget. */
+    const kittyfb_rect large = {16, 8, 48, 24};
+    const kittyfb_rect small = {2, 2, 6, 6};
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_SHM;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    if (kittyfb_active_transport(&session) != KITTYFB_TRANSPORT_SHM) {
+        (void)fprintf(stderr,
+                      "  SKIPPED: shared memory unavailable in this "
+                      "environment\n");
+        kittyfb_stop(&session);
+        (void)close(master);
+        (void)close(slave);
+        return true;
+    }
+    drain_descriptor(master);
+
+    CHECK(present_and_capture(&session, master, frame, FRAME_W, FRAME_H, 1u,
+                              buffer, sizeof(buffer), &used));
+    CHECK(extract_shm_name(buffer, used, shm_name, sizeof(shm_name)));
+    CHECK(consume_shm_frame(shm_name, frame, FRAME_W, FRAME_H));
+
+    fill_test_frame(frame, FRAME_W, FRAME_H, 2u);
+    CHECK(kittyfb_present_damage(
+        &session, frame, FRAME_W, FRAME_H, &large, 1u));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "t=s"));
+    CHECK(!wire_has(buffer, used, "a=f"));
+    CHECK(extract_shm_name(buffer, used, shm_name, sizeof(shm_name)));
+    CHECK(consume_shm_frame(shm_name, frame, FRAME_W, FRAME_H));
+    CHECK(wait_for_encoded_frames(&session, 2u));
+    kittyfb_get_stats(&session, &stats);
+    CHECK(stats.damage_presents == 0u);
+    CHECK(stats.damage_fallbacks == 1u);
+    CHECK(stats.damage_bytes == 0u);
+
+    fill_test_frame(frame, FRAME_W, FRAME_H, 3u);
+    CHECK(kittyfb_present_damage(
+        &session, frame, FRAME_W, FRAME_H, &small, 1u));
+    used = 0u;
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wire_has(buffer, used, "a=f"));
+    CHECK(!wire_has(buffer, used, "t=s"));
+    kittyfb_get_stats(&session, &stats);
+    CHECK(stats.damage_presents == 1u);
+    CHECK(stats.damage_fallbacks == 1u);
 
     kittyfb_stop(&session);
     CHECK(close(master) == 0);
@@ -3249,6 +3332,8 @@ main(void)
          test_pty_try_damage_declines_when_busy},
         {"PTY shm frame accepts inline damage",
          test_pty_shm_frame_accepts_inline_damage},
+        {"PTY shm large damage sends a shared frame",
+         test_pty_shm_large_damage_sends_shared_frame},
         {"PTY scroll compose and fallback",
          test_pty_scroll_compose_and_fallback},
         {"PTY damage falls back", test_pty_damage_falls_back},

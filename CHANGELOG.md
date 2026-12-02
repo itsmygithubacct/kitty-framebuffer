@@ -21,6 +21,11 @@
   id, which Kitty rejects on continuation packets.
 - Permit inline `a=f` damage patches after a full image was delivered through
   shared memory, retaining the cheapest transport for both update sizes.
+- With shared memory active, send damage over 2.5% of the frame as a
+  shared-memory frame instead of synchronous compressed patches. At 3816x2124
+  a full shared-memory frame costs the caller about 22 ms, which the patch path
+  exceeds at about 2.6% of the frame (35% inline was ~300 ms and 6.9 MB of
+  escape stream per present).
 - Add scroll presentation, fallback, byte, mixed-transport, and wire-protocol
   coverage.
 - Publish shared-memory frames from the presenting caller: pixels are written

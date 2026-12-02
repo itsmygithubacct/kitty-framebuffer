@@ -59,6 +59,14 @@
  * damage that is really a full repaint. */
 #define KITTYFB_DAMAGE_FRACTION_NUMERATOR 7u
 #define KITTYFB_DAMAGE_FRACTION_DENOMINATOR 20u
+/* With shared memory active, a full frame costs the caller one copy into a
+ * slot and sends a ~100-byte packet, while each patch is still packed,
+ * compressed, base64-encoded and written through the PTY on the calling
+ * thread.  Caller CPU for the two crosses at 2.2-2.6% of the frame from
+ * 640x360 to 3816x2124 (bench: full-width bands against a consumed
+ * t=s frame), so above 1/40 a shared-memory session sends the frame. */
+#define KITTYFB_SHM_DAMAGE_FRACTION_NUMERATOR 1u
+#define KITTYFB_SHM_DAMAGE_FRACTION_DENOMINATOR 40u
 #define KITTYFB_DAMAGE_MAX_RECTS 64
 
 /* The probe never places an image (a=q is query-only), so this id cannot
@@ -2479,15 +2487,21 @@ static size_t collect_damage_rects(
     return usable;
 }
 
-/* The damaged-pixel budget below which patching beats one clean frame,
- * computed without overflowing the total * numerator product. */
-static size_t damage_budget(size_t total_pixels)
+/* The damaged-pixel budget below which patching beats one clean frame on
+ * the session's transport, computed without overflowing the
+ * total * numerator product.  shm_active is fixed for the session's run. */
+static size_t damage_budget(const kittyfb_session *session,
+                            size_t total_pixels)
 {
-    return (total_pixels / KITTYFB_DAMAGE_FRACTION_DENOMINATOR) *
-               KITTYFB_DAMAGE_FRACTION_NUMERATOR +
-           ((total_pixels % KITTYFB_DAMAGE_FRACTION_DENOMINATOR) *
-            KITTYFB_DAMAGE_FRACTION_NUMERATOR) /
-               KITTYFB_DAMAGE_FRACTION_DENOMINATOR;
+    const size_t numerator = session->shm_active
+                                 ? KITTYFB_SHM_DAMAGE_FRACTION_NUMERATOR
+                                 : KITTYFB_DAMAGE_FRACTION_NUMERATOR;
+    const size_t denominator = session->shm_active
+                                   ? KITTYFB_SHM_DAMAGE_FRACTION_DENOMINATOR
+                                   : KITTYFB_DAMAGE_FRACTION_DENOMINATOR;
+
+    return (total_pixels / denominator) * numerator +
+           ((total_pixels % denominator) * numerator) / denominator;
 }
 
 /*
@@ -2503,7 +2517,8 @@ static size_t damage_budget(size_t total_pixels)
  *     Replacing that frame instead is the same newest-wins bargain
  *     the pending slot already makes;
  *   - too much changed, where per-rect overhead and many small zlib
- *     streams cost more than one clean frame.
+ *     streams cost more than one clean frame on this transport
+ *     (see damage_budget).
  *
  * Falling back rather than refusing is what lets a caller use this
  * unconditionally instead of reasoning about when it pays.  A damage call
@@ -2738,7 +2753,7 @@ static kittyfb_present_result present_damage_run(
         return KITTYFB_PRESENT_ERROR;
     }
     (void)__atomic_fetch_add(&session->present_serial, 1u, __ATOMIC_RELAXED);
-    damage_limit = damage_budget(rgba_length / 4u);
+    damage_limit = damage_budget(session, rgba_length / 4u);
     usable = collect_damage_rects(rects, rect_count, width, height, clamped,
                                   &too_many_rects, &damaged_pixels);
     if (usable == 0u && !too_many_rects) {
@@ -3104,7 +3119,7 @@ bool kittyfb_present_scroll_region(
             &too_many_rects, &damaged_pixels);
     }
 
-    damage_limit = damage_budget(rgba_length / 4u);
+    damage_limit = damage_budget(session, rgba_length / 4u);
 
     src_x = region.x0 + (dx < 0 ? -dx : 0);
     src_y = region.y0 + (dy < 0 ? -dy : 0);
