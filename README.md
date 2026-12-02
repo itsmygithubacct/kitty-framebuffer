@@ -67,6 +67,7 @@ The full loop, with resize and failure handling, is in [docs/api.md](docs/api.md
 | `kittyfb_width`, `kittyfb_height`, `kittyfb_check_resize`, `kittyfb_notify_resize` | framebuffer size and resize detection |
 | `kittyfb_present` | queue a whole frame for the presenter thread |
 | `kittyfb_present_damage`, `kittyfb_try_present_damage` | patch changed rectangles (blocking or non-blocking) |
+| `kittyfb_present_changes` | present a whole frame, sending only what changed since the last one (nothing when identical) |
 | `kittyfb_present_scroll_region`, `kittyfb_present_scroll` | shift retained pixels and patch the exposed edge |
 | `kittyfb_active_transport`, `kittyfb_reap_orphans` | report the chosen transport; clean up a dead session's shared-memory objects |
 | `kittyfb_get_stats`, `kittyfb_failed` | counters and the latched failure flag |
