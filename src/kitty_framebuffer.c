@@ -1630,7 +1630,7 @@ static probe_result probe_for_graphics(kittyfb_session *session)
     printed = snprintf(
         expected,
         sizeof(expected),
-        "\x1b_Gi=%d",
+        "\x1b_Gi=%d;OK\x1b\\",
         KITTYFB_PROBE_IMAGE_ID);
     if (printed < 0 || (size_t)printed >= sizeof(expected)) {
         errno = EOVERFLOW;
@@ -1729,7 +1729,7 @@ static void resolve_transport(kittyfb_session *session)
     }
     if (requested == KITTYFB_TRANSPORT_AUTO) {
         const char *tmux = getenv("TMUX");
-        if (tmux != NULL && tmux[0] != '\0') {
+        if ((tmux != NULL && tmux[0] != '\0') || getenv("SSH_CONNECTION") || getenv("SSH_TTY")) {
             return;
         }
     }

@@ -1249,6 +1249,9 @@ test_pty_probe_rejects_da1_only_terminal(void)
     CHECK(start_with_fake_terminal(&session, master, slave, &options,
                                    da1_only_reply, &saved_errno) == -1);
     CHECK(saved_errno == ENOTSUP);
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+        "\x1b_Gi=31;ENOTSUP\x1b\\\x1b[?62c", &saved_errno) == -1);
+    CHECK(saved_errno == ENOTSUP);
     CHECK(session.shm_slots == NULL);
     CHECK(session.shm_slot_count == 0);
     CHECK(tcgetattr(slave, &after) == 0);
@@ -2843,6 +2846,19 @@ test_shm_auto_declines_under_tmux(void)
     CHECK(kittyfb_active_transport(&session) == KITTYFB_TRANSPORT_INLINE);
 
     kittyfb_stop(&session);
+    CHECK(unsetenv("TMUX") == 0);
+    CHECK(setenv("SSH_CONNECTION", "remote", 1) == 0);
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    CHECK(kittyfb_active_transport(&session) == KITTYFB_TRANSPORT_INLINE);
+    kittyfb_stop(&session);
+    CHECK(setenv("KITTYFB_TRANSPORT", "shm", 1) == 0);
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    CHECK(kittyfb_active_transport(&session) == KITTYFB_TRANSPORT_SHM);
+    kittyfb_stop(&session);
+    CHECK(unsetenv("KITTYFB_TRANSPORT") == 0);
+    CHECK(unsetenv("SSH_CONNECTION") == 0);
     CHECK(close(master) == 0);
     CHECK(close(slave) == 0);
 
