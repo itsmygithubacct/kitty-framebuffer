@@ -742,12 +742,53 @@ void kittyfb_get_stats(kittyfb_session *session, kittyfb_stats *out)
 
 /*
  * Slot names must be unique across concurrent sessions in this process
- * and across processes.  The pid separates processes and this counter
- * separates sessions within one; a pid recycled from a dead process can
- * still collide with its leaked objects, which shm_slot_publish() handles
- * by unlinking the stale name and retrying once.
+ * and across processes.  The pid and its namespace separate processes and
+ * this counter separates sessions within one.  A name can still exist
+ * already - a leaked object from a dead process whose pid was recycled,
+ * or a writer that shares /dev/shm without being visible to us - and it
+ * is never removed: creation moves on to a fresh serial instead.
  */
 static unsigned shm_session_serial;
+
+#define KITTYFB_SHM_NAME_ATTEMPTS 16
+
+unsigned long kittyfb_pid_namespace(void)
+{
+    struct stat state;
+
+    return stat("/proc/self/ns/pid", &state) == 0 ?
+        (unsigned long)state.st_ino : 0ul;
+}
+
+static bool shm_slot_name(struct kittyfb_shm_slot *slot, unsigned serial,
+                          int index, unsigned long pid_namespace)
+{
+    int printed = snprintf(slot->name, sizeof(slot->name),
+                           "/kilix-fb-%ld-%u-%d-%lu",
+                           (long)getpid(), serial, index, pid_namespace);
+
+    return printed > 0 && (size_t)printed < sizeof(slot->name);
+}
+
+/* Create the slot's object, taking fresh names while one already exists. */
+static int shm_slot_create(struct kittyfb_shm_slot *slot, int index)
+{
+    unsigned long pid_namespace = kittyfb_pid_namespace();
+
+    for (int attempt = 0; attempt < KITTYFB_SHM_NAME_ATTEMPTS; attempt++) {
+        int fd = shm_open(slot->name, O_RDWR | O_CREAT | O_EXCL, 0600);
+
+        if (fd >= 0 || errno != EEXIST) return fd;
+        if (!shm_slot_name(slot, __atomic_fetch_add(&shm_session_serial, 1u,
+                                                    __ATOMIC_RELAXED),
+                           index, pid_namespace)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+    }
+    errno = EEXIST;
+    return -1;
+}
 
 static void shm_slot_release(struct kittyfb_shm_slot *slot)
 {
@@ -894,13 +935,7 @@ static bool shm_enqueue_frame(
         return false;
     }
 
-    int fd = shm_open(slot->name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd < 0 && errno == EEXIST) {
-        /* A leaked object from a dead process whose pid we now carry.
-         * Nothing live can own it: the name embeds our own pid. */
-        (void)shm_unlink(slot->name);
-        fd = shm_open(slot->name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    }
+    int fd = shm_slot_create(slot, (int)(slot - session->shm_slots));
     if (fd < 0) {
         return false;
     }
@@ -947,6 +982,7 @@ static bool shm_ring_create(kittyfb_session *session, int slot_count)
 {
     unsigned serial = __atomic_fetch_add(
         &shm_session_serial, 1u, __ATOMIC_RELAXED);
+    unsigned long pid_namespace = kittyfb_pid_namespace();
     struct kittyfb_shm_slot *slots =
         calloc((size_t)slot_count, sizeof(*slots));
 
@@ -955,14 +991,7 @@ static bool shm_ring_create(kittyfb_session *session, int slot_count)
     }
     for (int index = 0; index < slot_count; index++) {
         slots[index].fd = -1;
-        int printed = snprintf(
-            slots[index].name,
-            sizeof(slots[index].name),
-            "/kilix-fb-%ld-%u-%d",
-            (long)getpid(),
-            serial,
-            index);
-        if (printed < 0 || (size_t)printed >= sizeof(slots[index].name)) {
+        if (!shm_slot_name(&slots[index], serial, index, pid_namespace)) {
             free(slots);
             return false;
         }
@@ -971,11 +1000,7 @@ static bool shm_ring_create(kittyfb_session *session, int slot_count)
     /* A probe is the only way to know shm_open() is usable here: it fails
      * on systems without /dev/shm mounted, and inside containers that
      * deny it, and neither is visible any other way. */
-    int probe = shm_open(slots[0].name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (probe < 0 && errno == EEXIST) {
-        (void)shm_unlink(slots[0].name);
-        probe = shm_open(slots[0].name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    }
+    int probe = shm_slot_create(&slots[0], 0);
     if (probe < 0) {
         free(slots);
         return false;
@@ -988,6 +1013,59 @@ static bool shm_ring_create(kittyfb_session *session, int slot_count)
     return true;
 }
 
+/* Parse one unsigned decimal component no greater than maximum: digits
+ * only, no sign or space. */
+static bool parse_name_number(const char **cursor, unsigned long maximum,
+                              unsigned long *value)
+{
+    const char *text = *cursor;
+    unsigned long result = 0ul;
+
+    if (*text < '0' || *text > '9') return false;
+    while (*text >= '0' && *text <= '9') {
+        unsigned long digit = (unsigned long)(*text - '0');
+
+        if (result > (maximum - digit) / 10ul) return false;
+        result = result * 10ul + digit;
+        text++;
+    }
+    *cursor = text;
+    *value = result;
+    return true;
+}
+
+/* Accept exactly "kilix-fb-<pid>-<serial>-<slot>-<pid namespace>" as
+ * shm_slot_name() writes it.  Older names without the namespace, and
+ * anything else sharing the prefix, are not ours to judge. */
+static bool parse_frame_name(const char *name, pid_t *owner,
+                             unsigned long *pid_namespace)
+{
+    static const char prefix[] = "kilix-fb-";
+    const char *cursor = name;
+    unsigned long pid;
+    unsigned long serial;
+    unsigned long slot;
+
+    if (strncmp(cursor, prefix, sizeof(prefix) - 1u) != 0) return false;
+    cursor += sizeof(prefix) - 1u;
+    if (!parse_name_number(&cursor, (unsigned long)INT_MAX, &pid) ||
+        pid == 0ul || *cursor++ != '-' ||
+        !parse_name_number(&cursor, (unsigned long)UINT_MAX, &serial) ||
+        *cursor++ != '-' ||
+        !parse_name_number(&cursor,
+                           (unsigned long)(KITTYFB_SHM_SLOTS_MAX - 1),
+                           &slot) ||
+        *cursor++ != '-' ||
+        !parse_name_number(&cursor, ULONG_MAX, pid_namespace) ||
+        *pid_namespace == 0ul || *cursor != '\0') {
+        return false;
+    }
+    (void)serial;
+    (void)slot;
+    *owner = (pid_t)pid;
+    return true;
+}
+
 /*
  * Best-effort cleanup of objects left behind by a process that died
  * without unwinding - a SIGKILL, or a crash before kittyfb_stop().  The
@@ -996,40 +1074,42 @@ static bool shm_ring_create(kittyfb_session *session, int slot_count)
  * risk, so the names carry the owning pid instead and a later run
  * reclaims them.
  *
- * Only objects whose pid no longer exists are removed, so a running
- * session's frames are never pulled out from under it.  Linux exposes
- * shared memory as a directory; elsewhere this does nothing, which is
- * correct rather than merely tolerable - the leak is bounded by
- * shm_slots frames per crashed process and tmpfs is cleared on reboot.
+ * Only well-formed frame names from this PID namespace whose pid no
+ * longer exists are removed: a pid means nothing in another namespace
+ * that shares /dev/shm, so a running session's frames are never pulled
+ * out from under it.  Names without a namespace, from before it was
+ * recorded, are left alone.  Linux exposes shared memory as a directory;
+ * elsewhere this does nothing, which is correct rather than merely
+ * tolerable - the leak is bounded by shm_slots frames per crashed process
+ * and tmpfs is cleared on reboot.
  */
 int kittyfb_reap_orphans(void)
 {
-    static const char prefix[] = "kilix-fb-";
-    DIR *directory = opendir("/dev/shm");
+    unsigned long own_namespace = kittyfb_pid_namespace();
+    DIR *directory;
     struct dirent *entry;
     int reaped = 0;
 
+    if (own_namespace == 0ul) {
+        return 0;
+    }
+    directory = opendir("/dev/shm");
     if (directory == NULL) {
         return 0;
     }
     while ((entry = readdir(directory)) != NULL) {
         char name[KITTYFB_SHM_NAME_MAX];
-        long owner;
-        char *end;
+        unsigned long pid_namespace;
+        pid_t owner;
         int printed;
 
-        if (strncmp(entry->d_name, prefix, sizeof(prefix) - 1u) != 0) {
-            continue;
-        }
-        errno = 0;
-        owner = strtol(entry->d_name + sizeof(prefix) - 1u, &end, 10);
-        if (errno != 0 || end == entry->d_name + sizeof(prefix) - 1u ||
-            *end != '-' || owner <= 0) {
+        if (!parse_frame_name(entry->d_name, &owner, &pid_namespace) ||
+            pid_namespace != own_namespace) {
             continue;
         }
         /* ESRCH is the only answer that proves the owner is gone.  EPERM
          * means a live process this user may not signal. */
-        if (kill((pid_t)owner, 0) == 0 || errno != ESRCH) {
+        if (kill(owner, 0) == 0 || errno != ESRCH) {
             continue;
         }
         printed = snprintf(name, sizeof(name), "/%s", entry->d_name);

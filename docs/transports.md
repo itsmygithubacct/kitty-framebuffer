@@ -39,8 +39,11 @@ in `stats.frames_dropped`, exactly as a frame arriving while the encoder
 is busy is dropped. Dropping is not failing: the session continues.
 
 A process killed without unwinding leaves its objects behind. Names embed
-the owning pid, so `kittyfb_reap_orphans()` can remove the ones whose
-owner is gone without touching a running session's frames. A normal
+the owning pid and its PID namespace, so `kittyfb_reap_orphans()` can
+remove the ones whose owner is gone without touching a running session's
+frames, including those of a viewer in another container that shares
+`/dev/shm`. Names it does not fully recognise, including those from
+releases before the namespace was recorded, are left alone. A normal
 `kittyfb_stop()` already releases this session's objects.
 
 The library is presentation only. Keyboard input is a separate concern;

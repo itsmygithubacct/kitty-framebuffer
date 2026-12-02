@@ -19,11 +19,16 @@ extern "C" {
 /* Shared-memory object name capacity, including the terminator.  POSIX
  * only guarantees NAME_MAX bytes for a portable shm name and Kitty caps
  * the payload at 2048; this is far below both and long enough for the
- * "/kilix-fb-<pid>-<serial>-<slot>" scheme. */
+ * "/kilix-fb-<pid>-<serial>-<slot>-<pid namespace>" scheme. */
 #define KITTYFB_SHM_NAME_MAX 64u
 
 /* Upper bound on shm slots, matching the option's documented range. */
 #define KITTYFB_SHM_SLOTS_MAX 16
+
+/* Identity of this process's PID namespace (its nsfs inode), or 0 when it
+ * cannot be read.  Frame names carry it so orphan reaping only judges
+ * pids it can see. */
+unsigned long kittyfb_pid_namespace(void);
 
 /*
  * One shared-memory slot.  A slot is "busy" from the moment its object

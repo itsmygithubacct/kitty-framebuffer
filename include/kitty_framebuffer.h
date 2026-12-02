@@ -492,9 +492,12 @@ void kittyfb_notify_resize(void);
 
 /*
  * Unlink shared-memory frames left behind by processes that died without
- * unwinding, and return how many were removed.  Objects owned by a live
- * process are never touched, so this is safe to call while other
- * sessions are running.
+ * unwinding, and return how many were removed.  Only well-formed frame
+ * names from this process's PID namespace are judged; objects owned by a
+ * live process, frames from other namespaces sharing /dev/shm, names from
+ * older releases without a namespace, and unrelated objects that share the
+ * prefix are never touched, so this is safe to call while other sessions
+ * are running.
  *
  * Optional, and only useful on systems that expose shared memory as a
  * directory (Linux); elsewhere it returns 0.  Call it at startup if the

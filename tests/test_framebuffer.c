@@ -3043,13 +3043,19 @@ test_shm_reap_orphans(void)
 {
     /* A process that dies without unwinding leaves its frames behind.
      * Reaping must remove exactly those, and must not touch an object
-     * whose owner is still running - this process. */
-    char dead_name[64];
-    char live_name[64];
+     * whose owner is still running - this process - one whose owner lives
+     * in another PID namespace, or anything else sharing the prefix. */
+    enum { KEPT = 10 };
+    char orphan[64];
+    char kept[KEPT][96];
+    unsigned long ns = kittyfb_pid_namespace();
     long dead_pid = 0;
     int fd;
-    int reaped;
 
+    if (ns == 0ul) {
+        (void)fprintf(stderr, "  SKIPPED: no PID namespace identity\n");
+        return true;
+    }
     /* Find a pid that does not exist, so the object looks abandoned. */
     for (long candidate = 4194303L; candidate > 1L; --candidate) {
         if (kill((pid_t)candidate, 0) != 0 && errno == ESRCH) {
@@ -3062,14 +3068,31 @@ test_shm_reap_orphans(void)
         return true;
     }
 
-    (void)snprintf(dead_name, sizeof(dead_name), "/kilix-fb-%ld-0-0",
+    (void)snprintf(orphan, sizeof(orphan), "/kilix-fb-%ld-0-0-%lu",
+                   dead_pid, ns);
+    (void)snprintf(kept[0], sizeof(kept[0]), "/kilix-fb-%ld-0-0-%lu",
+                   (long)getpid(), ns);
+    (void)snprintf(kept[1], sizeof(kept[1]), "/kilix-fb-%ld-0-0-%lu",
+                   dead_pid, ns + 1ul);
+    (void)snprintf(kept[2], sizeof(kept[2]), "/kilix-fb-%ld-0-0",
                    dead_pid);
-    (void)snprintf(live_name, sizeof(live_name), "/kilix-fb-%ld-0-0",
-                   (long)getpid());
-    (void)shm_unlink(dead_name);
-    (void)shm_unlink(live_name);
+    (void)snprintf(kept[3], sizeof(kept[3]), "/kilix-fb-%ld-0-0-%lux",
+                   dead_pid, ns);
+    (void)snprintf(kept[4], sizeof(kept[4]), "/kilix-fb-%ld-0-0-%lu-1",
+                   dead_pid, ns);
+    (void)snprintf(kept[5], sizeof(kept[5]), "/kilix-fb-%ld-x-0-%lu",
+                   dead_pid, ns);
+    (void)snprintf(kept[6], sizeof(kept[6]), "/kilix-fb-%ld-other",
+                   dead_pid);
+    (void)snprintf(kept[7], sizeof(kept[7]), "/kilix-fb-+%ld-0-0-%lu",
+                   dead_pid, ns);
+    (void)snprintf(kept[8], sizeof(kept[8]),
+                   "/kilix-fb-%ld4294967296-0-0-%lu", dead_pid, ns);
+    (void)snprintf(kept[9], sizeof(kept[9]), "/kilix-fb-%ld-0-99-%lu",
+                   dead_pid, ns);
 
-    fd = shm_open(dead_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    (void)shm_unlink(orphan);
+    fd = shm_open(orphan, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         (void)fprintf(stderr,
                       "  SKIPPED: shared memory unavailable in this "
@@ -3077,19 +3100,104 @@ test_shm_reap_orphans(void)
         return true;
     }
     CHECK(close(fd) == 0);
-    fd = shm_open(live_name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    CHECK(fd >= 0);
-    CHECK(close(fd) == 0);
+    for (int i = 0; i < KEPT; ++i) {
+        (void)shm_unlink(kept[i]);
+        fd = shm_open(kept[i], O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0);
+        CHECK(close(fd) == 0);
+    }
 
-    reaped = kittyfb_reap_orphans();
-    CHECK(reaped >= 1);
+    CHECK(kittyfb_reap_orphans() >= 1);
 
-    /* The abandoned one is gone; the live owner's survives. */
-    CHECK(shm_open(dead_name, O_RDONLY, 0) < 0);
-    fd = shm_open(live_name, O_RDONLY, 0);
-    CHECK(fd >= 0);
-    CHECK(close(fd) == 0);
-    CHECK(shm_unlink(live_name) == 0);
+    /* The abandoned one is gone; everything else survives. */
+    CHECK(shm_open(orphan, O_RDONLY, 0) < 0);
+    for (int i = 0; i < KEPT; ++i) {
+        fd = shm_open(kept[i], O_RDONLY, 0);
+        CHECK(fd >= 0);
+        CHECK(close(fd) == 0);
+        CHECK(shm_unlink(kept[i]) == 0);
+    }
+    return true;
+}
+
+/* A slot name that already exists belongs to someone else: the ring takes
+ * a fresh name rather than unlinking it. */
+static bool
+test_shm_name_collision_keeps_existing(void)
+{
+    enum { FRAME_W = 16, FRAME_H = 8, TAKEN = 4 };
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    static uint8_t frame[(size_t)FRAME_W * FRAME_H * 4u];
+    static char buffer[65536];
+    char taken[TAKEN][64];
+    char expected[64];
+    char name[128];
+    unsigned long ns = kittyfb_pid_namespace();
+    unsigned serial;
+    size_t used = 0u;
+    int fd;
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.probe_graphics = false;
+    options.transport = KITTYFB_TRANSPORT_SHM;
+    options.shm_slots = 1;
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    if (kittyfb_active_transport(&session) != KITTYFB_TRANSPORT_SHM) {
+        (void)fprintf(stderr,
+                      "  SKIPPED: shared memory unavailable in this "
+                      "environment\n");
+        kittyfb_stop(&session);
+        (void)close(master);
+        (void)close(slave);
+        return true;
+    }
+    /* New names carry this process's pid and PID namespace. */
+    CHECK(sscanf(session.shm_slots[0].name, "/kilix-fb-%*d-%u-0-%*u",
+                 &serial) == 1);
+    (void)snprintf(expected, sizeof(expected), "/kilix-fb-%ld-%u-0-%lu",
+                   (long)getpid(), serial, ns);
+    CHECK(strcmp(session.shm_slots[0].name, expected) == 0);
+    kittyfb_stop(&session);
+
+    /* Occupy the next session's names, then start one. */
+    for (int i = 0; i < TAKEN; ++i) {
+        (void)snprintf(taken[i], sizeof(taken[i]), "/kilix-fb-%ld-%u-0-%lu",
+                       (long)getpid(), serial + 1u + (unsigned)i, ns);
+        (void)shm_unlink(taken[i]);
+        fd = shm_open(taken[i], O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0);
+        CHECK(write(fd, "keep", 4u) == 4);
+        CHECK(close(fd) == 0);
+    }
+    kittyfb_session_init(&session);
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    CHECK(kittyfb_active_transport(&session) == KITTYFB_TRANSPORT_SHM);
+    drain_descriptor(master);
+    fill_test_frame(frame, FRAME_W, FRAME_H, 3u);
+    CHECK(kittyfb_present(&session, frame, FRAME_W, FRAME_H));
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(extract_shm_name(buffer, used, name, sizeof(name)));
+    for (int i = 0; i < TAKEN; ++i) CHECK(strcmp(name, taken[i]) != 0);
+    CHECK(consume_shm_frame(name, frame, FRAME_W, FRAME_H));
+    kittyfb_stop(&session);
+
+    for (int i = 0; i < TAKEN; ++i) {
+        struct stat state;
+
+        fd = shm_open(taken[i], O_RDONLY, 0);
+        CHECK(fd >= 0);
+        CHECK(fstat(fd, &state) == 0 && state.st_size == 4);
+        CHECK(close(fd) == 0);
+        CHECK(shm_unlink(taken[i]) == 0);
+    }
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
     return true;
 }
 
@@ -3158,7 +3266,9 @@ main(void)
         {"PTY shm publish failure rolls back",
          test_pty_shm_publish_failure_rolls_back},
         {"shm AUTO declines under tmux", test_shm_auto_declines_under_tmux},
-        {"shm reap orphans", test_shm_reap_orphans}
+        {"shm reap orphans", test_shm_reap_orphans},
+        {"shm name collision keeps existing",
+         test_shm_name_collision_keeps_existing}
     };
     size_t passed = 0u;
     size_t index;
