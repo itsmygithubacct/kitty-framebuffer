@@ -1410,6 +1410,7 @@ bool kittyfb_present(
         return false;
     }
 
+    (void)__atomic_fetch_add(&session->present_serial, 1u, __ATOMIC_RELAXED);
     pthread_mutex_lock(&session->frame_lock);
     if (session->presenter_failed ||
         (session->presenter_started && !session->presenter_running)) {
@@ -1544,6 +1545,10 @@ static void presenter_shutdown(
         free(session->z_buffer);
         free(session->b64_buffer);
         free(session->packet_buffer);
+        free(session->changes_frame);
+        session->changes_frame = NULL;
+        session->changes_capacity = 0;
+        session->changes_width = session->changes_height = 0;
         session->rgb_buffer = NULL;
         session->z_buffer = NULL;
         session->b64_buffer = NULL;
@@ -2518,6 +2523,7 @@ static kittyfb_present_result present_damage_run(
     if (rects == NULL) {
         return KITTYFB_PRESENT_ERROR;
     }
+    (void)__atomic_fetch_add(&session->present_serial, 1u, __ATOMIC_RELAXED);
     damage_limit = damage_budget(rgba_length / 4u);
     usable = collect_damage_rects(rects, rect_count, width, height, clamped,
                                   &too_many_rects, &damaged_pixels);
@@ -2625,6 +2631,146 @@ kittyfb_present_result kittyfb_try_present_damage(
                               rect_count, false);
 }
 
+#define KITTYFB_CHANGES_TILE 64
+
+/*
+ * The tiles of `next` that differ from `shown`, as rects: each 64-pixel
+ * band's runs of changed tiles become one rect apiece.  When that is more
+ * rects than a damage present takes, each band collapses to the span of
+ * its changes, and then neighbouring bands merge until they fit.
+ */
+static size_t changed_tiles(
+    const uint8_t *next,
+    const uint8_t *shown,
+    int width,
+    int height,
+    kittyfb_rect *rects)
+{
+    const int tile = KITTYFB_CHANGES_TILE;
+    size_t count = 0u;
+    bool spans = false;
+
+    for (int y0 = 0; y0 < height; y0 += tile) {
+        int y1 = y0 + tile < height ? y0 + tile : height;
+        int run = -1;
+        int first = -1;
+        int last = -1;
+
+        for (int x0 = 0; x0 <= width; x0 += tile) {
+            bool changed = false;
+
+            if (x0 < width) {
+                int x1 = x0 + tile < width ? x0 + tile : width;
+                size_t bytes = (size_t)(x1 - x0) * 4u;
+
+                for (int y = y0; y < y1 && !changed; ++y) {
+                    size_t at = ((size_t)y * (size_t)width + (size_t)x0) * 4u;
+                    changed = memcmp(next + at, shown + at, bytes) != 0;
+                }
+            }
+            if (changed) {
+                if (run < 0) {
+                    run = x0;
+                }
+                if (first < 0) {
+                    first = x0;
+                }
+                last = x0 + tile < width ? x0 + tile : width;
+            } else if (run >= 0) {
+                if (!spans && count == KITTYFB_DAMAGE_MAX_RECTS) {
+                    spans = true;  /* too many runs: one span per band */
+                    count = 0u;
+                    y0 = -tile;    /* start again over every band */
+                    break;
+                }
+                if (!spans) {
+                    rects[count++] = (kittyfb_rect){
+                        run, y0, x0 < width ? x0 : width, y1};
+                }
+                run = -1;
+            }
+        }
+        if (y0 < 0) {
+            continue;
+        }
+        if (spans && first >= 0) {
+            if (count == KITTYFB_DAMAGE_MAX_RECTS) {
+                /* Halve: merge each pair of neighbouring spans. */
+                size_t merged = 0u;
+
+                for (size_t i = 0u; i < count; i += 2u) {
+                    kittyfb_rect a = rects[i];
+
+                    if (i + 1u < count) {
+                        kittyfb_rect b = rects[i + 1u];
+
+                        a.x0 = a.x0 < b.x0 ? a.x0 : b.x0;
+                        a.x1 = a.x1 > b.x1 ? a.x1 : b.x1;
+                        a.y1 = b.y1;
+                    }
+                    rects[merged++] = a;
+                }
+                count = merged;
+            }
+            rects[count++] = (kittyfb_rect){first, y0, last, y1};
+        }
+    }
+    return count;
+}
+
+bool kittyfb_present_changes(
+    kittyfb_session *session,
+    const uint8_t *rgba,
+    int width,
+    int height)
+{
+    kittyfb_rect rects[KITTYFB_DAMAGE_MAX_RECTS];
+    size_t length;
+    bool comparable;
+    bool clearing;
+    bool ok;
+
+    if (session == NULL || !session->active || rgba == NULL ||
+        !frame_byte_count(width, height, &length)) {
+        return false;
+    }
+    pthread_mutex_lock(&session->frame_lock);
+    clearing = session->clear_pending;
+    pthread_mutex_unlock(&session->frame_lock);
+    comparable = !clearing && session->changes_frame != NULL &&
+                 session->changes_width == width &&
+                 session->changes_height == height &&
+                 session->changes_serial ==
+                     __atomic_load_n(&session->present_serial, __ATOMIC_RELAXED);
+    if (comparable) {
+        size_t count = changed_tiles(rgba, session->changes_frame,
+                                     width, height, rects);
+
+        if (count == 0u) {
+            pthread_mutex_lock(&session->frame_lock);
+            session->stats.changes_skipped++;
+            pthread_mutex_unlock(&session->frame_lock);
+            return true;
+        }
+        ok = kittyfb_present_damage(session, rgba, width, height,
+                                    rects, count);
+    } else {
+        ok = kittyfb_present(session, rgba, width, height);
+    }
+
+    session->changes_width = session->changes_height = 0;
+    if (!ok || !grow_bytes(&session->changes_frame,
+                           &session->changes_capacity, length)) {
+        return ok;
+    }
+    (void)memcpy(session->changes_frame, rgba, length);
+    session->changes_width = width;
+    session->changes_height = height;
+    session->changes_serial =
+        __atomic_load_n(&session->present_serial, __ATOMIC_RELAXED);
+    return ok;
+}
+
 static bool kilix_scroll_compose_available(void)
 {
     const char *value = getenv("KITTY_KILIX_RENDERING");
@@ -2685,6 +2831,7 @@ bool kittyfb_present_scroll_region(
         (extra_rect_count > 0u && extra_rects == NULL)) {
         return false;
     }
+    (void)__atomic_fetch_add(&session->present_serial, 1u, __ATOMIC_RELAXED);
     if (!damage_rect_valid(scroll_region, width, height, &region)) {
         return present_scroll_fallback(session, rgba, width, height);
     }
