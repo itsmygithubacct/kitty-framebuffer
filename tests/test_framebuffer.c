@@ -1017,7 +1017,7 @@ test_pty_lifecycle(void)
     static char buffer[65536];
     size_t used;
     static const char restore_sequence[] =
-        "\x1b[?2026l\x1b\\"
+        "\x1b[?2026l"
         "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
         "\x1b_Ga=d,d=i,i=2,q=2\x1b\\"
         "\x1b[?2026l\x1b[?1003l\x1b[?25h\x1b[?1049l";

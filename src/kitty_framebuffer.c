@@ -486,6 +486,7 @@ static bool write_raw(kittyfb_session *session, const char *data, size_t size)
         ssize_t count = write(session->output_fd, data + offset, size - offset);
         if (count > 0) {
             offset += (size_t)count;
+            session->partial_output = offset < size;
             stalled_polls = 0;
             continue;
         }
@@ -537,7 +538,10 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
         if (!write_raw(session, data + start, i - start) ||
             !write_raw(session, "\x1bPtmux;\x1b", 8) ||
             !write_raw(session, data + i, end - i) ||
-            !write_raw(session, "\x1b\x1b\\\x1b\\", 5)) return false;
+            !write_raw(session, "\x1b\x1b\\\x1b\\", 5)) {
+            session->partial_output = true;
+            return false;
+        }
         start = end + 2;
         i = start - 1;
     }
@@ -1778,6 +1782,30 @@ static bool build_emergency_sequence(kittyfb_session *session)
     return true;
 }
 
+static void finish_partial_output(kittyfb_session *session)
+{
+    if (session->partial_output) {
+        (void)write_raw(session, "\x1b\\", 2);
+        session->partial_output = false;
+    }
+}
+
+/* Ordinary teardown runs with the presenter joined, so it knows whether a
+ * graphics string was left open.  Send ST only then: the emergency
+ * sequence's unconditional ST is for signal time, where that is unknown.
+ * Its layout is "\x1b[?2026l" "\x1b\\" followed by the rest. */
+static void write_restore_sequence(kittyfb_session *session)
+{
+    static const size_t end_sync = sizeof("\x1b[?2026l") - 1u;
+    static const size_t prefix = end_sync + 2u;
+
+    if (session->emergency_length <= prefix) return;
+    finish_partial_output(session);
+    (void)write_all(session, session->emergency, end_sync);
+    (void)write_all(session, session->emergency + prefix,
+                    session->emergency_length - prefix);
+}
+
 static void set_geometry(kittyfb_session *session, const kittyfb_geometry *g)
 {
     session->width = g->width;
@@ -1868,6 +1896,7 @@ int kittyfb_start(
     session->presenter_failed = false;
     session->frame_pending = false;
     session->clear_pending = false;
+    session->partial_output = false;
     session->shown_image_id = session->options.image_id_b;
     session->termios_saved = false;
     session->winch_handler_installed = false;
@@ -1959,10 +1988,7 @@ int kittyfb_start(
 
 fail:
     failure = errno;
-    if (setup_started && session->emergency_length > 0) {
-        (void)write_all(session, session->emergency,
-                        session->emergency_length);
-    }
+    if (setup_started) write_restore_sequence(session);
     if (session->winch_handler_installed) {
         (void)sigaction(SIGWINCH, &session->saved_winch_action, NULL);
         session->winch_handler_installed = false;
@@ -2063,12 +2089,17 @@ static void restore_process_state(kittyfb_session *session)
     }
 }
 
+void kittyfb_quiesce(kittyfb_session *session)
+{
+    if (session && session->active) {
+        presenter_shutdown(session, false);
+        finish_partial_output(session);
+    }
+}
+
 static void restore_terminal(kittyfb_session *session)
 {
-    if (session->emergency_length > 0) {
-        (void)write_all(session, session->emergency,
-                        session->emergency_length);
-    }
+    write_restore_sequence(session);
     restore_process_state(session);
 }
 

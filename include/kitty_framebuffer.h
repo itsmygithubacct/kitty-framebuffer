@@ -164,6 +164,7 @@ typedef struct kittyfb_session {
     int origin_y;
     char origin_sequence[32];
     bool clear_pending;
+    bool partial_output;
 
     /* saved terminal state */
     struct termios saved_termios;
@@ -524,6 +525,15 @@ void kittyfb_suspend(kittyfb_session *session);
  * again afterwards.
  */
 void kittyfb_stop(kittyfb_session *session);
+
+/*
+ * Join the presenter and close any graphics string it left unfinished,
+ * without restoring the terminal.  A layer sharing the output descriptor
+ * calls this before writing its own teardown controls, then calls
+ * kittyfb_stop() or kittyfb_suspend().  A later present restarts the
+ * presenter.
+ */
+void kittyfb_quiesce(kittyfb_session *session);
 
 /*
  * Async-signal-safe restore for fatal-signal handlers: no locks, no
