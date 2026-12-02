@@ -77,6 +77,27 @@ larger than `PTRDIFF_MAX` are rejected, and every buffer growth is verified, so
 oversized or hostile dimensions fail cleanly with `false` rather than attempting
 an impossible allocation or corrupting memory.
 
+### Letting the library find the damage
+
+A retained interface (a dashboard, a camera wall) often redraws its whole
+frame every tick while little of it changes. `kittyfb_present_changes()`
+takes that whole frame and compares it, in 64-pixel tiles, with the last
+frame it presented: an identical frame writes nothing (counted in
+`changes_skipped`), changed tiles go out through `kittyfb_present_damage()`,
+and the first frame, a new size, a pending resize clear, or any other present
+since the last call sends a full frame.
+
+```c
+for (;;) {
+    draw_everything(rgba);
+    kittyfb_present_changes(&session, rgba, width, height);
+}
+```
+
+The session keeps one copy of the frame, freed by `kittyfb_stop()`. Like
+damage presents the call is synchronous; make it from the thread that makes
+the session's other presents.
+
 ## Resize handling
 
 `kittyfb_check_resize()` re-reads the window size (a cheap ioctl; call it
