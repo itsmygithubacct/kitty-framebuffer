@@ -1853,6 +1853,15 @@ test_pty_present_changes(void)
     CHECK(wire_has(buffer, used, "v=64"));
     CHECK(!wire_has(buffer, used, "a=T"));
 
+    for (int w = 63; w <= 65; ++w) {
+        used = 0;
+        CHECK(kittyfb_present_changes(&session, frame, w, FRAME_H));
+        CHECK(wait_for_bytes(master, buffer, sizeof buffer, &used, "\x1b[?2026l", 8));
+        frame[4 * (w - 1)] ^= 1;
+        CHECK(kittyfb_present_changes(&session, frame, w, FRAME_H));
+        used = 0;
+        CHECK(wait_for_bytes(master, buffer, sizeof buffer, &used, "\x1b[?2026l", 8));
+    }
     /* Scattered changes, more runs than a damage present takes, still
      * arrive (merged into spans), and the next identical frame is quiet. */
     for (int ty = 0; ty < FRAME_H / 64; ++ty) {

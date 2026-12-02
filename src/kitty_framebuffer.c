@@ -2678,7 +2678,7 @@ static size_t changed_tiles(
         int first = -1;
         int last = -1;
 
-        for (int x0 = 0; x0 <= width; x0 += tile) {
+        for (int x0 = 0; ; x0 += width - x0 < tile ? width - x0 : tile) {
             bool changed = false;
 
             if (x0 < width) {
@@ -2711,6 +2711,7 @@ static size_t changed_tiles(
                 }
                 run = -1;
             }
+            if (x0 == width) break;
         }
         if (y0 < 0) {
             continue;
