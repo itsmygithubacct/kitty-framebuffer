@@ -788,7 +788,12 @@ static bool shm_slot_store(int fd, const uint8_t *data, size_t size)
     size_t offset = 0u;
 
     while (offset < size) {
-        ssize_t count = pwrite(fd, data + offset, size - offset,
+        uint8_t opaque[16384];
+        size_t length = size - offset < sizeof opaque ? size - offset : sizeof opaque;
+        memcpy(opaque, data + offset, length);
+        for (size_t i = 3u - offset % 4u; i < length; i += 4u)
+            opaque[i] = 255u;
+        ssize_t count = pwrite(fd, opaque, length,
                                (off_t)offset);
 
         if (count > 0) {

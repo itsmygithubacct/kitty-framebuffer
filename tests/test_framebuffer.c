@@ -348,7 +348,7 @@ fill_test_frame(uint8_t *rgba, int width, int height, uint8_t salt)
             rgba[at] = (uint8_t)(x * 7 + salt);
             rgba[at + 1] = (uint8_t)(y * 13 + salt);
             rgba[at + 2] = (uint8_t)(x ^ y);
-            rgba[at + 3] = 255u;
+            rgba[at + 3] = (uint8_t)(x + salt);
         }
     }
 }
@@ -941,7 +941,11 @@ consume_shm_frame(
     CHECK((size_t)info.st_size == size);
     mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
     CHECK(mapping != MAP_FAILED);
-    CHECK(memcmp(mapping, rgba, size) == 0);
+    for (size_t i = 0; i < size; i += 4) {
+        const uint8_t *pixel = (const uint8_t *)mapping + i;
+        CHECK(memcmp(pixel, rgba + i, 3) == 0);
+        CHECK(pixel[3] == 255);
+    }
     CHECK(munmap(mapping, size) == 0);
     CHECK(close(fd) == 0);
     CHECK(shm_unlink(name) == 0);
