@@ -2789,6 +2789,71 @@ test_pty_shm_transport(void)
     return true;
 }
 
+/* A view that stops changing must still give back the frames the terminal
+ * has read: no later frame arrives to sweep the ring for it. */
+static bool
+test_pty_shm_idle_reaps_consumed_frames(void)
+{
+    enum { FRAME_W = 64, FRAME_H = 32 };
+    int master = -1;
+    int slave = -1;
+    kittyfb_session session;
+    kittyfb_options options;
+    static uint8_t frame[(size_t)FRAME_W * FRAME_H * 4u];
+    static char buffer[65536];
+    char name[128];
+    size_t used = 0u;
+    bool released = false;
+    int held_fd;
+
+    CHECK(open_test_pty(&master, &slave, 100, 30, 900, 540, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.probe_graphics = false;
+    options.transport = KITTYFB_TRANSPORT_SHM;
+    options.shm_slots = 1;
+    CHECK(kittyfb_start(&session, slave, slave, &options) == 0);
+    if (kittyfb_active_transport(&session) != KITTYFB_TRANSPORT_SHM) {
+        (void)fprintf(stderr,
+                      "  SKIPPED: shared memory unavailable in this "
+                      "environment\n");
+        kittyfb_stop(&session);
+        (void)close(master);
+        (void)close(slave);
+        return true;
+    }
+    drain_descriptor(master);
+    fill_test_frame(frame, FRAME_W, FRAME_H, 5u);
+    CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+    CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
+                         "\x1b[?2026l", 8u));
+    CHECK(wait_for_encoded_frames(&session, 1u));
+    CHECK(extract_shm_name(buffer, used, name, sizeof(name)));
+    pthread_mutex_lock(&session.frame_lock);
+    held_fd = session.shm_slots[0].fd;
+    pthread_mutex_unlock(&session.frame_lock);
+    CHECK(held_fd >= 0);
+    CHECK(consume_shm_frame(name, frame, FRAME_W, FRAME_H));
+
+    /* Identical refreshes send nothing, so only an idle reap can help. */
+    for (int attempt = 0; attempt < 300 && !released; ++attempt) {
+        CHECK(kittyfb_present_changes(&session, frame, FRAME_W, FRAME_H));
+        pthread_mutex_lock(&session.frame_lock);
+        released = !session.shm_slots[0].busy &&
+                   session.shm_slots[0].fd < 0;
+        pthread_mutex_unlock(&session.frame_lock);
+        if (!released) sleep_milliseconds(10);
+    }
+    /* Closing the last handle of the unlinked object frees its pages. */
+    CHECK(released);
+    CHECK(pty_is_quiet(master));
+
+    kittyfb_stop(&session);
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    return true;
+}
+
 static bool
 test_pty_shm_saturation_drops(void)
 {
@@ -3083,6 +3148,8 @@ main(void)
         {"PTY damage serializes with presenter",
          test_pty_damage_serializes_with_presenter},
         {"PTY shm transport", test_pty_shm_transport},
+        {"PTY shm idle reaps consumed frames",
+         test_pty_shm_idle_reaps_consumed_frames},
         {"PTY shm saturation drops", test_pty_shm_saturation_drops},
         {"PTY present changes after restart",
          test_pty_present_changes_after_restart},

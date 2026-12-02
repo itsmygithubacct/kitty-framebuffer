@@ -69,6 +69,12 @@
  * many consecutive slices without progress. */
 #define KITTYFB_WRITE_STALL_LIMIT 40
 
+/* While the terminal still holds shared-memory frames, an idle presenter
+ * wakes to reap the ones it has read, backing off from the first delay to
+ * the last; once none are outstanding it sleeps until the next frame. */
+#define KITTYFB_SHM_REAP_FIRST_MS 25L
+#define KITTYFB_SHM_REAP_LAST_MS 1000L
+
 static const char BASE64_TABLE[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -666,7 +672,14 @@ void kittyfb_session_init(kittyfb_session *session)
     session->output_fd = -1;
     session->saved_output_flags = -1;
     (void)pthread_mutex_init(&session->frame_lock, NULL);
-    (void)pthread_cond_init(&session->frame_cond, NULL);
+    {
+        pthread_condattr_t attributes;
+
+        (void)pthread_condattr_init(&attributes);
+        (void)pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+        (void)pthread_cond_init(&session->frame_cond, &attributes);
+        (void)pthread_condattr_destroy(&attributes);
+    }
     (void)pthread_mutex_init(&session->output_lock, NULL);
 }
 
@@ -1337,15 +1350,52 @@ static bool shm_present_queued(kittyfb_session *session, bool from_presenter)
     return ok;
 }
 
+/* frame_lock must be held.  Reaps read slots; true while any remain with
+ * the terminal. */
+static bool shm_frames_outstanding(kittyfb_session *session)
+{
+    return session->shm_active && session->shm_slots != NULL &&
+           shm_ring_reap(session) < session->shm_slot_count;
+}
+
+/* frame_lock must be held.  Sleep until a frame is pending or the
+ * presenter stops, reaping consumed shared-memory frames meanwhile so an
+ * idle view does not pin their tmpfs pages. */
+static void presenter_wait(kittyfb_session *session)
+{
+    long delay_ms = KITTYFB_SHM_REAP_FIRST_MS;
+
+    while (!session->frame_pending && session->presenter_running) {
+        struct timespec deadline;
+
+        if (!shm_frames_outstanding(session) ||
+            clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+            pthread_cond_wait(&session->frame_cond, &session->frame_lock);
+            delay_ms = KITTYFB_SHM_REAP_FIRST_MS;
+            continue;
+        }
+        deadline.tv_sec += delay_ms / 1000L;
+        deadline.tv_nsec += (delay_ms % 1000L) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        if (pthread_cond_timedwait(&session->frame_cond, &session->frame_lock,
+                                   &deadline) == ETIMEDOUT &&
+            delay_ms < KITTYFB_SHM_REAP_LAST_MS) {
+            delay_ms = delay_ms * 2L < KITTYFB_SHM_REAP_LAST_MS ?
+                delay_ms * 2L : KITTYFB_SHM_REAP_LAST_MS;
+        }
+    }
+}
+
 static void *presenter_main(void *opaque)
 {
     kittyfb_session *session = opaque;
 
     for (;;) {
         pthread_mutex_lock(&session->frame_lock);
-        while (!session->frame_pending && session->presenter_running) {
-            pthread_cond_wait(&session->frame_cond, &session->frame_lock);
-        }
+        presenter_wait(session);
         if (!session->presenter_running) {
             pthread_mutex_unlock(&session->frame_lock);
             break;
