@@ -369,6 +369,35 @@ static bool benchmark_presenter(void)
             goto stop_reader;
         }
     }
+    {
+        /* A retained interface redrawing whole frames: compare with
+         * inline_noise_640x360_ms, what resending each frame costs. */
+        const int repetitions = 100;
+
+        if (!kittyfb_present_changes(&session, frame, WIDTH, HEIGHT) ||
+            !wait_for_idle(&session)) {
+            goto stop_reader;
+        }
+        start = monotonic_ns();
+        for (int run = 0; run < repetitions; ++run) {
+            if (!kittyfb_present_changes(&session, frame, WIDTH, HEIGHT)) {
+                goto stop_reader;
+            }
+        }
+        elapsed = monotonic_ns() - start;
+        (void)printf("changes_unchanged_640x360_ms %.3f\n",
+                     (double)elapsed / 1.0e6 / repetitions);
+        start = monotonic_ns();
+        for (int run = 0; run < repetitions; ++run) {
+            frame[((size_t)200 * WIDTH + 300u) * 4u] ^= (uint8_t)(run + 1);
+            if (!kittyfb_present_changes(&session, frame, WIDTH, HEIGHT)) {
+                goto stop_reader;
+            }
+        }
+        elapsed = monotonic_ns() - start;
+        (void)printf("changes_one_tile_640x360_ms %.3f\n",
+                     (double)elapsed / 1.0e6 / repetitions);
+    }
     ok = true;
 
 stop_reader:

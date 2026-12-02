@@ -146,6 +146,7 @@ typedef struct kittyfb_stats {
     uint64_t scroll_presents;   /* scroll-composed frames plus exposed patches */
     uint64_t scroll_fallbacks;  /* scroll calls retransmitted as full frames */
     uint64_t scroll_bytes;      /* compose and patch escape-stream bytes */
+    uint64_t changes_skipped;   /* kittyfb_present_changes() frames unchanged */
 } kittyfb_stats;
 
 /* Public so callers can allocate it without malloc; fields are internal. */
@@ -216,6 +217,15 @@ typedef struct kittyfb_session {
     struct kittyfb_shm_slot *shm_slots;
     int shm_slot_count;
     bool shm_active;
+
+    /* kittyfb_present_changes(): a copy of the last frame it presented,
+     * valid while no other present has run since (present_serial). */
+    uint8_t *changes_frame;
+    size_t changes_capacity;
+    int changes_width;
+    int changes_height;
+    uint64_t changes_serial;
+    uint64_t present_serial;
 
     /* prebuilt restore sequence for the async-signal path */
     char emergency[224];
@@ -356,6 +366,31 @@ bool kittyfb_present_damage(
     int height,
     const kittyfb_rect *rects,
     size_t rect_count);
+
+/*
+ * Present a whole frame and let the library work out what changed.
+ *
+ * For a retained interface - a dashboard, a camera wall, an editor - that
+ * redraws its complete frame every tick but changes only parts of it.  The
+ * session keeps a copy of the last frame this function presented and
+ * compares the new one against it in 64-pixel tiles:
+ *
+ *   - an identical frame writes nothing at all;
+ *   - changed tiles go out through kittyfb_present_damage(), which still
+ *     falls back to a full frame when patching would not pay;
+ *   - the first frame, a new size, a pending resize clear, or any other
+ *     present call since the last one sends a full frame.
+ *
+ * The comparison costs one pass over the frame in memcmp, far below the
+ * cost of encoding and writing it.  Like kittyfb_present_damage() this is
+ * synchronous; call it from the thread that makes the other presents.
+ * Returns false where kittyfb_present() / kittyfb_present_damage() would.
+ */
+bool kittyfb_present_changes(
+    kittyfb_session *session,
+    const uint8_t *rgba,
+    int width,
+    int height);
 
 /* The outcome of a bounded present attempt. */
 typedef enum kittyfb_present_result {

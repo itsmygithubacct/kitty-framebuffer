@@ -2,6 +2,12 @@
 
 ## 0.5.0 — Unreleased
 
+- Add `kittyfb_present_changes()`: present a whole frame and let the library
+  find what changed against the last one, in 64-pixel tiles. An identical frame
+  writes nothing; changes go out as damage patches; anything else that
+  presented in between, a resize, or a new size sends a full frame. In the
+  benchmark an unchanged 640x360 frame costs 0.12 ms and a one-tile change
+  0.42 ms, against 46-91 ms to resend it.
 - Add `kittyfb_present_scroll()` for retained-image shifts. Kilix terminals use
   overlapping same-frame replacement composition and patch the exposed strips;
   standard terminals and unsafe or uneconomical states retain the full-frame
