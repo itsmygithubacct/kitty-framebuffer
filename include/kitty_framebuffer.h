@@ -303,6 +303,21 @@ int kittyfb_reap_orphans(void);
 void kittyfb_suspend(kittyfb_session *session);
 
 /*
+ * Join the presenter and close whatever escape it may have left open,
+ * without restoring the terminal: end a pending synchronized update and
+ * terminate a half-written graphics APC.  The alternate screen, images,
+ * cursor and termios are untouched.
+ *
+ * Call this before another layer writes its own restore sequences to the
+ * same terminal (keyboard flags, mouse modes): the presenter writes frames
+ * from its own thread, and a restore written while a frame is in flight
+ * lands inside the graphics payload, where the terminal discards it.
+ * Then call kittyfb_stop() or kittyfb_suspend() as usual.  A later
+ * kittyfb_present() starts a new presenter.  Safe to call twice.
+ */
+void kittyfb_quiesce(kittyfb_session *session);
+
+/*
  * Join the presenter thread, free its buffers and restore the terminal:
  * close any half-written graphics escape, end a pending synchronized
  * update, delete this session's two image ids (and no other images),

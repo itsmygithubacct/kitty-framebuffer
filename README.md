@@ -167,6 +167,14 @@ placed - then shows the cursor, leaves the alternate screen, and restores
 termios and descriptor flags. Stop is safe to call twice, and the
 session can be started again afterwards.
 
+`kittyfb_quiesce()` joins the presenter and closes whatever escape it may
+have left open, without restoring the terminal: it ends a pending
+synchronized update and terminates a half-written graphics APC. The
+alternate screen, images, cursor and termios are untouched. Call it
+before another layer writes to the same terminal, then call
+`kittyfb_stop()` or `kittyfb_suspend()` as usual. A later
+`kittyfb_present()` starts a new presenter. Safe to call twice.
+
 `kittyfb_emergency_restore()` is for fatal-signal handlers. It is
 async-signal-safe: no locks, no join. It fences the presenter thread
 through a `sig_atomic_t` flag so no further frame bytes interleave with
@@ -216,9 +224,13 @@ share no state. Start `kitty-framebuffer` first: its probe reads the
 graphics/DA1 responses from the input descriptor, and a keyboard decoder
 reading concurrently would swallow them. (Alternatively set
 `probe_graphics = false`.) Then start the keyboard layer with its
-`make_raw` disabled, since this library already owns raw mode - and stop
-it before `kittyfb_stop()`, so its mode pop happens inside the alternate
-screen it was pushed on.
+`make_raw` disabled, since this library already owns raw mode. Before
+that layer writes its own restore, call `kittyfb_quiesce()`: the
+presenter writes frames from its own thread, and a restore written
+while a frame is in flight lands inside the graphics payload, where the
+terminal discards it. Then stop the keyboard layer, then
+`kittyfb_stop()`, so the mode pop still happens inside the alternate
+screen.
 
 ## Behavior contract
 
