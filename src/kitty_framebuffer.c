@@ -2112,6 +2112,31 @@ void kittyfb_suspend(kittyfb_session *session)
     session->active = 0;
 }
 
+void kittyfb_quiesce(kittyfb_session *session)
+{
+    /* Ends a synchronized update, then closes any APC the cancelled
+     * presenter abandoned mid-payload; the second ?2026l covers the case
+     * where the first one was itself consumed as APC payload. */
+    static const char close_open_escapes[] =
+        "\x1b[?2026l\x1b\\\x1b[?2026l";
+
+    if (session == NULL ||
+        (!session->active && !session->presenter_started)) {
+        return;
+    }
+    /* Cancelling may abort a frame write part way through its payload;
+     * the joined presenter can no longer write, so the close below is
+     * the last frame-layer byte before the caller's own restore. */
+    presenter_shutdown(session, false);
+    if (!session->active) {
+        return;
+    }
+    pthread_mutex_lock(&session->output_lock);
+    (void)write_all(session, close_open_escapes,
+                    sizeof close_open_escapes - 1u);
+    pthread_mutex_unlock(&session->output_lock);
+}
+
 void kittyfb_emergency_restore(kittyfb_session *session)
 {
     if (session == NULL) {

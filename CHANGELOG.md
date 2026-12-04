@@ -39,6 +39,9 @@
 
 ## 0.4.0 — Unreleased
 
+- Add `kittyfb_quiesce()`: join the presenter and close any frame escape it
+  left open, so another layer's keyboard or mouse restore written next is not
+  swallowed as graphics payload.
 - Add `kittyfb_present_damage()`, `kittyfb_rect`, and damage statistics for
   synchronous in-place edits of an existing Kitty image. This changes the
   public session/stat structure layout; rebuild dependent objects and libraries.
