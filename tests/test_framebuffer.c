@@ -1704,6 +1704,138 @@ test_pty_frames_and_patches_from_two_threads(void)
     return true;
 }
 
+/*
+ * Another layer's restore must not land inside a frame.
+ *
+ * A keyboard or mouse restore written straight to the terminal while the
+ * presenter is part way through a frame's base64 payload is swallowed as
+ * APC data, and the terminal is left in those modes after the program
+ * exits.  kittyfb_quiesce() joins the presenter and closes whatever it
+ * left open, so bytes written after it are parsed as escapes again.
+ */
+typedef struct capture_state {
+    int master;
+    int stop;
+    char *buffer;
+    size_t capacity;
+    size_t used;
+} capture_state;
+
+static void *capture_reader(void *opaque)
+{
+    capture_state *state = opaque;
+
+    for (;;) {
+        char chunk[512];
+        ssize_t count = read(state->master, chunk, sizeof(chunk));
+
+        if (count > 0) {
+            size_t room = state->capacity - state->used;
+            size_t keep = (size_t)count < room ? (size_t)count : room;
+
+            memcpy(state->buffer + state->used, chunk, keep);
+            state->used += keep;
+            /* Read slowly so a frame is still being written when the
+             * test quiesces. */
+            sleep_milliseconds(1);
+            continue;
+        }
+        if (__atomic_load_n(&state->stop, __ATOMIC_ACQUIRE) != 0) {
+            return NULL;
+        }
+        sleep_milliseconds(1);
+    }
+}
+
+/* Is offset `end` of the stream inside an unterminated APC? */
+static bool inside_apc(const char *buffer, size_t end)
+{
+    bool open = false;
+
+    for (size_t i = 0u; i + 1u < end; ++i) {
+        if (buffer[i] != '\x1b') {
+            continue;
+        }
+        if (buffer[i + 1u] == '_') {
+            open = true;
+        } else if (buffer[i + 1u] == '\\') {
+            open = false;
+        }
+    }
+    return open;
+}
+
+static bool
+test_pty_quiesce_closes_a_frame_in_flight(void)
+{
+    enum { FRAME_MAX_W = 640, FRAME_MAX_H = 360, ROUNDS = 12 };
+    static const char marker[] = "\x1b[<u";
+    static uint8_t frame[(size_t)FRAME_MAX_W * FRAME_MAX_H * 4u];
+    static char captured[64u * 1024u * 1024u];
+    int master = -1;
+    int slave = -1;
+    int flags;
+    kittyfb_session session;
+    kittyfb_options options;
+    capture_state state;
+    pthread_t reader;
+    size_t at;
+
+    /* Noise compresses poorly, so each frame is a long payload. */
+    uint32_t seed = 2463534242u;
+    for (size_t i = 0u; i < sizeof(frame); i++) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        frame[i] = (uint8_t)seed;
+    }
+    CHECK(open_test_pty(&master, &slave, 160, 45, 1280, 720, NULL));
+    kittyfb_session_init(&session);
+    kittyfb_options_init(&options);
+    options.transport = KITTYFB_TRANSPORT_INLINE;
+    options.min_width = 1;
+    options.min_height = 1;
+    options.max_width = FRAME_MAX_W;
+    options.max_height = FRAME_MAX_H;
+    CHECK(start_with_fake_terminal(&session, master, slave, &options,
+                                   graphics_reply, NULL) == 0);
+    flags = fcntl(master, F_GETFL);
+    CHECK(flags >= 0 && fcntl(master, F_SETFL, flags | O_NONBLOCK) == 0);
+
+    state.master = master;
+    state.stop = 0;
+    state.buffer = captured;
+    state.capacity = sizeof(captured);
+    state.used = 0u;
+    CHECK(pthread_create(&reader, NULL, capture_reader, &state) == 0);
+    for (int i = 0; i < ROUNDS; i++) {
+        CHECK(kittyfb_present(&session, frame, kittyfb_width(&session),
+                              kittyfb_height(&session)));
+        sleep_milliseconds(2);
+    }
+
+    kittyfb_quiesce(&session);
+    kittyfb_quiesce(&session);
+    /* What kitty-input writes on stop: straight to the descriptor. */
+    CHECK(write(slave, marker, sizeof marker - 1u) ==
+          (ssize_t)(sizeof marker - 1u));
+    kittyfb_stop(&session);
+    sleep_milliseconds(50);
+    __atomic_store_n(&state.stop, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_join(reader, NULL) == 0);
+
+    CHECK(state.used < state.capacity);
+    at = find_bytes(captured, state.used, marker, sizeof marker - 1u);
+    CHECK(at != SIZE_MAX);
+    CHECK(contains_bytes(captured, at, "\x1b_G", 3u));
+    CHECK(!inside_apc(captured, at));
+    /* stop still restores the terminal after a quiesce. */
+    CHECK(contains_str(captured + at, state.used - at, "\x1b[?1049l"));
+    CHECK(close(master) == 0);
+    CHECK(close(slave) == 0);
+    return true;
+}
+
 /* Does the captured escape stream contain this literal? */
 static bool wire_has(const char *buffer, size_t used, const char *needle)
 {
@@ -2444,6 +2576,8 @@ main(void)
         {"PTY damage rect handling", test_pty_damage_rect_handling},
         {"PTY damage serializes with presenter",
          test_pty_damage_serializes_with_presenter},
+        {"PTY quiesce closes a frame in flight",
+         test_pty_quiesce_closes_a_frame_in_flight},
         {"PTY shm transport", test_pty_shm_transport},
         {"PTY shm saturation drops", test_pty_shm_saturation_drops},
         {"PTY shm publish failure rolls back",
