@@ -1713,8 +1713,13 @@ void kittyfb_emergency_restore(kittyfb_session *session)
     /* write, tcsetattr, fcntl and sigaction are async-signal-safe; the
      * output descriptor is non-blocking, so nothing here can hang. */
     if (session->emergency_length > 0) {
-        (void)write(session->output_fd, session->emergency,
-                    session->emergency_length);
+        size_t sent = 0u;
+        while (sent < session->emergency_length) {
+            ssize_t count = write(session->output_fd, session->emergency + sent,
+                                  session->emergency_length - sent);
+            if (count > 0) sent += (size_t)count;
+            else if (count >= 0 || errno != EINTR) break;
+        }
     }
     if (session->termios_saved) {
         (void)tcsetattr(session->input_fd, TCSAFLUSH,
