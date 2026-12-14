@@ -750,8 +750,14 @@ probe_replier_main(void *opaque)
     } while (ready < 0 && errno == EINTR);
     if (ready > 0) {
         sleep_milliseconds(replier->reply_delay_ms);
-        (void)write(replier->master_fd, replier->reply,
-                    strlen(replier->reply));
+        size_t sent = 0u;
+        size_t length = strlen(replier->reply);
+        while (sent < length) {
+            ssize_t count = write(replier->master_fd, replier->reply + sent,
+                                  length - sent);
+            if (count > 0) sent += (size_t)count;
+            else if (count >= 0 || errno != EINTR) break;
+        }
     }
     return NULL;
 }
