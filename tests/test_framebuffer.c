@@ -487,6 +487,41 @@ test_geometry_small_terminal_clamps(void)
 }
 
 static bool
+test_oversized_placement(void)
+{
+    kittyfb_options options;
+    kittyfb_geometry g;
+    static char packet[8192];
+    static char payload[4100];
+    size_t length;
+
+    /* A 640 by 400 window with 9 by 18 cells can hold 71 columns and
+     * 22 rows. A placement that advances the cursor can then scroll
+     * the menu up by two rows while its pointer targets stay put. */
+    kittyfb_options_init(&options);
+    options.min_width = 640;
+    options.min_height = 400;
+    CHECK(kittyfb_derive_geometry(71, 22, 639, 396, &options, &g));
+    CHECK(g.width > 639 && g.height > 396);
+    CHECK(g.origin_column == 1 && g.origin_row == 1);
+
+    (void)memset(payload, 'A', sizeof(payload));
+    length = kittyfb_build_packet(
+        packet, sizeof(packet), payload, sizeof(payload),
+        1, 2, g.width, g.height, "\x1b[1;1H", true);
+    CHECK(length > 0u);
+    CHECK(contains_str(packet, length, "a=T,f=24,i=1,q=2,C=1,"));
+    CHECK(contains_str(packet, length, "\x1b_Gm=0;AAAA\x1b\\"));
+
+    length = kittyfb_build_shm_packet(
+        packet, sizeof(packet), "/kilix-fb-1234-0-2",
+        2, 1, g.width, g.height, "\x1b[1;1H", true);
+    CHECK(length > 0u);
+    CHECK(contains_str(packet, length, "a=T,f=32,i=2,q=2,C=1,"));
+    return true;
+}
+
+static bool
 test_packet_chunk_boundaries(void)
 {
     enum { PAYLOAD_MAX = 10000 };
@@ -495,9 +530,9 @@ test_packet_chunk_boundaries(void)
     size_t length;
     size_t header_end;
     static const char header_4096[] =
-        "\x1b_Ga=T,f=24,i=1,q=2,o=z,s=640,v=400,m=0;";
+        "\x1b_Ga=T,f=24,i=1,q=2,C=1,o=z,s=640,v=400,m=0;";
     static const char header_more[] =
-        "\x1b_Ga=T,f=24,i=1,q=2,o=z,s=640,v=400,m=1;";
+        "\x1b_Ga=T,f=24,i=1,q=2,C=1,o=z,s=640,v=400,m=1;";
 
     (void)memset(payload, 'A', sizeof(payload));
 
@@ -541,12 +576,18 @@ test_packet_chunk_boundaries(void)
               packet, length, payload, 10000u,
               1, 2, 640, 400, "\x1b[1;1H", false) == 0u);
 
-    /* Clearing after the first chunk would erase the upload in progress. */
+    /* A large resized frame should only synchronize its final chunk.
+     * Home + ED 0 clears the text without erasing the pending upload.
+     * The old frame is deleted by its id inside the same update. */
     length = kittyfb_build_packet(
         packet, sizeof(packet), payload, 10000u,
         1, 2, 640, 400, "\x1b[3;5H", true);
     CHECK(length > 0u);
-    CHECK(starts_with(packet, length, "\x1b[?2026h\x1b[2J\x1b[3;5H\x1b_Ga=T,"));
+    CHECK(starts_with(packet, length, header_more));
+    CHECK(!contains_str(packet, length, "\x1b[2J"));
+    CHECK(contains_str(packet, length,
+                       "\x1b[?2026h\x1b[H\x1b[0J\x1b[3;5H\x1b_Gm=0;"));
+    CHECK(ends_with(packet, length, "\x1b_Ga=d,d=I,i=2,q=2\x1b\\\x1b[?2026l"));
     CHECK(count_bytes(packet, length, "\x1b[?2026h", 8u) == 1u);
     CHECK(count_bytes(packet, length, "\x1b[?2026l", 8u) == 1u);
 
@@ -577,7 +618,7 @@ test_packet_wrapper_and_delete(void)
     CHECK(starts_with(packet, length, cleared_prefix));
     CHECK(contains_str(
         packet, length,
-        "\x1b_Ga=T,f=24,i=7,q=2,o=z,s=320,v=200,m=0;AAAA\x1b\\"));
+        "\x1b_Ga=T,f=24,i=7,q=2,C=1,o=z,s=320,v=200,m=0;AAAA\x1b\\"));
     CHECK(ends_with(packet, length, trailer));
 
     length = kittyfb_build_packet(
@@ -641,7 +682,7 @@ test_shm_packet_shape(void)
         (const uint8_t *)name, strlen(name), encoded);
     CHECK(encoded_length > 0u);
     CHECK((size_t)snprintf(expected, sizeof(expected),
-                           "\x1b_Ga=T,f=32,i=1,q=2,t=s,s=320,v=180;%.*s\x1b\\",
+                           "\x1b_Ga=T,f=32,i=1,q=2,C=1,t=s,s=320,v=180;%.*s\x1b\\",
                            (int)encoded_length, encoded) < sizeof(expected));
     CHECK(contains_str(packet, length, expected));
 
@@ -1070,7 +1111,7 @@ test_pty_lifecycle(void)
                               buffer, sizeof(buffer), &used));
     CHECK(starts_with(buffer, used, "\x1b[?2026h\x1b[1;1H"));
     CHECK(decoded_payload_matches(
-        buffer, used, "\x1b_Ga=T,f=24,i=1,q=2,o=z,s=32,v=16,m=0;",
+        buffer, used, "\x1b_Ga=T,f=24,i=1,q=2,C=1,o=z,s=32,v=16,m=0;",
         frame, FRAME_W, FRAME_H));
     CHECK(contains_str(buffer, used, "\x1b_Ga=d,d=I,i=2,q=2\x1b\\"));
 
@@ -1078,7 +1119,7 @@ test_pty_lifecycle(void)
     CHECK(present_and_capture(&session, master, frame, FRAME_W, FRAME_H, 3u,
                               buffer, sizeof(buffer), &used));
     CHECK(contains_str(buffer, used,
-                       "\x1b_Ga=T,f=24,i=2,q=2,o=z,s=32,v=16,m=0;"));
+                       "\x1b_Ga=T,f=24,i=2,q=2,C=1,o=z,s=32,v=16,m=0;"));
     CHECK(contains_str(buffer, used, "\x1b_Ga=d,d=I,i=1,q=2\x1b\\"));
 
     /* Absurd dimensions are rejected without disturbing the session. */
@@ -1146,7 +1187,7 @@ test_pty_start_after_stop(void)
     CHECK(present_and_capture(&session, master, frame, FRAME_W, FRAME_H, 0u,
                               buffer, sizeof(buffer), &used));
     CHECK(contains_str(buffer, used,
-                       "\x1b_Ga=T,f=24,i=1,q=2,o=z,s=16,v=8,m=0;"));
+                       "\x1b_Ga=T,f=24,i=1,q=2,C=1,o=z,s=16,v=8,m=0;"));
     CHECK(contains_str(buffer, used, "\x1b_Ga=d,d=I,i=2,q=2\x1b\\"));
 
     kittyfb_stop(&session);
@@ -1746,6 +1787,7 @@ test_pty_frames_and_patches_from_two_threads(void)
 typedef struct capture_state {
     int master;
     int stop;
+    bool slow;
     char *buffer;
     size_t capacity;
     size_t used;
@@ -1767,7 +1809,7 @@ static void *capture_reader(void *opaque)
             state->used += keep;
             /* Read slowly so a frame is still being written when the
              * test quiesces. */
-            sleep_milliseconds(1);
+            if (state->slow) sleep_milliseconds(1);
             continue;
         }
         if (__atomic_load_n(&state->stop, __ATOMIC_ACQUIRE) != 0) {
@@ -1796,7 +1838,7 @@ static bool inside_apc(const char *buffer, size_t end)
 }
 
 static bool
-test_pty_quiesce_closes_a_frame_in_flight(void)
+check_quiesce_frame(bool slow)
 {
     enum { FRAME_MAX_W = 640, FRAME_MAX_H = 360, ROUNDS = 12 };
     static const char marker[] = "\x1b[<u";
@@ -1834,18 +1876,30 @@ test_pty_quiesce_closes_a_frame_in_flight(void)
 
     state.master = master;
     state.stop = 0;
+    state.slow = slow;
     state.buffer = captured;
     state.capacity = sizeof(captured);
     state.used = 0u;
+    /* Wait for the first chunk before starting the reader. The PTY
+     * cannot hold the whole noisy frame, so shutdown will race a write
+     * even when compression is slow. */
+    CHECK(kittyfb_present(&session, frame, kittyfb_width(&session),
+                          kittyfb_height(&session)));
+    CHECK(wait_for_bytes(master, captured, state.capacity, &state.used,
+                         "\x1b_Ga=T", 6u));
     CHECK(pthread_create(&reader, NULL, capture_reader, &state) == 0);
-    for (int i = 0; i < ROUNDS; i++) {
-        CHECK(kittyfb_present(&session, frame, kittyfb_width(&session),
-                              kittyfb_height(&session)));
-        sleep_milliseconds(2);
+    if (slow) {
+        for (int i = 1; i < ROUNDS; i++) {
+            CHECK(kittyfb_present(&session, frame, kittyfb_width(&session),
+                                  kittyfb_height(&session)));
+            sleep_milliseconds(2);
+        }
     }
 
+    const int64_t started = monotonic_milliseconds();
     kittyfb_quiesce(&session);
     kittyfb_quiesce(&session);
+    CHECK(monotonic_milliseconds() - started < 1500);
     /* What kitty-input writes on stop: straight to the descriptor. */
     CHECK(write(slave, marker, sizeof marker - 1u) ==
           (ssize_t)(sizeof marker - 1u));
@@ -1859,11 +1913,31 @@ test_pty_quiesce_closes_a_frame_in_flight(void)
     CHECK(at != SIZE_MAX);
     CHECK(contains_bytes(captured, at, "\x1b_G", 3u));
     CHECK(!inside_apc(captured, at));
+    if (!slow) {
+        /* A responsive terminal should receive a complete image.
+         * Closing a truncated payload with ST leaves a parse error. */
+        CHECK(contains_str(captured, at, "\x1b_Gm=0;"));
+        CHECK(contains_str(captured, at, "\x1b_Ga=d,d=I,"));
+        CHECK(count_bytes(captured, at, "\x1b[?2026h", 8u) == 1u);
+        CHECK(count_bytes(captured, at, "\x1b[?2026l", 8u) == 1u);
+    }
     /* stop still restores the terminal after a quiesce. */
     CHECK(contains_str(captured + at, state.used - at, "\x1b[?1049l"));
     CHECK(close(master) == 0);
     CHECK(close(slave) == 0);
     return true;
+}
+
+static bool
+test_pty_quiesce_closes_a_frame_in_flight(void)
+{
+    return check_quiesce_frame(true);
+}
+
+static bool
+test_pty_quiesce_drains_a_writable_frame(void)
+{
+    return check_quiesce_frame(false);
 }
 
 /* Does the captured escape stream contain this literal? */
@@ -2084,7 +2158,9 @@ test_pty_damage_falls_back(void)
     used = 0u;
     CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
                          "\x1b[?2026l", 8u));
-    CHECK(wire_has(buffer, used, "\x1b[2J"));
+    const bool chunked = wire_has(buffer, used, "\x1b_Gm=0;");
+    CHECK(wire_has(buffer, used,
+                   chunked ? "\x1b[H\x1b[0J" : "\x1b[2J"));
 
     kittyfb_get_stats(&session, &stats);
     CHECK(stats.damage_fallbacks == 5u);
@@ -2274,7 +2350,7 @@ test_pty_shm_transport(void)
     CHECK(present_and_capture(&session, master, frame_a, FRAME_W, FRAME_H, 0u,
                               buffer, sizeof(buffer), &used));
     CHECK(starts_with(buffer, used, "\x1b[?2026h\x1b[1;1H"));
-    CHECK(contains_str(buffer, used, "\x1b_Ga=T,f=32,i=1,q=2,t=s,s=32,v=16;"));
+    CHECK(contains_str(buffer, used, "\x1b_Ga=T,f=32,i=1,q=2,C=1,t=s,s=32,v=16;"));
     CHECK(contains_str(buffer, used, "\x1b_Ga=d,d=I,i=2,q=2\x1b\\"));
     CHECK(!contains_str(buffer, used, "o=z"));
 
@@ -2289,7 +2365,7 @@ test_pty_shm_transport(void)
      * contents changed under it. */
     CHECK(present_and_capture(&session, master, frame_b, FRAME_W, FRAME_H, 3u,
                               buffer, sizeof(buffer), &used));
-    CHECK(contains_str(buffer, used, "\x1b_Ga=T,f=32,i=2,q=2,t=s,s=32,v=16;"));
+    CHECK(contains_str(buffer, used, "\x1b_Ga=T,f=32,i=2,q=2,C=1,t=s,s=32,v=16;"));
     CHECK(contains_str(buffer, used, "\x1b_Ga=d,d=I,i=1,q=2\x1b\\"));
     CHECK(extract_shm_name(buffer, used, name_b, sizeof(name_b)));
     CHECK(strcmp(name_b, name_a) != 0);
@@ -2578,6 +2654,7 @@ main(void)
         {"base64 encoding", test_base64_encoding},
         {"geometry derivation", test_geometry_derivation},
         {"geometry small-terminal clamps", test_geometry_small_terminal_clamps},
+        {"oversized placement", test_oversized_placement},
         {"packet chunk boundaries", test_packet_chunk_boundaries},
         {"packet wrapper and delete", test_packet_wrapper_and_delete},
         {"shm packet shape", test_shm_packet_shape},
@@ -2611,6 +2688,8 @@ main(void)
          test_pty_damage_serializes_with_presenter},
         {"PTY quiesce closes a frame in flight",
          test_pty_quiesce_closes_a_frame_in_flight},
+        {"PTY quiesce drains a writable frame",
+         test_pty_quiesce_drains_a_writable_frame},
         {"PTY shm transport", test_pty_shm_transport},
         {"PTY shm saturation drops", test_pty_shm_saturation_drops},
         {"PTY shm publish failure rolls back",

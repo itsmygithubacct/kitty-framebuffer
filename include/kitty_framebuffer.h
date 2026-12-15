@@ -389,8 +389,9 @@ int kittyfb_reap_orphans(void);
 void kittyfb_suspend(kittyfb_session *session);
 
 /*
- * Join the presenter and close whatever escape it may have left open,
- * without restoring the terminal: end a pending synchronized update and
+ * Join the presenter without restoring the terminal. An orderly stop
+ * gives a partially written packet up to 200 ms to finish once the
+ * writer observes cancellation. If necessary, end a pending update and
  * terminate a half-written graphics APC, under the same lock frame writes
  * use.  The alternate screen, images, cursor and termios are untouched.
  *

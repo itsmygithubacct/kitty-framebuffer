@@ -25,10 +25,12 @@ How the pixels travel is a choice, and it matters more than it sounds.
   channel and base64-encodes the result into 4 KB graphics escapes.
   Only the final chunk, cursor position and removal of the previous image
   need synchronization. This keeps large uploads out of the terminal's
-  pending buffer. On resize the update starts before the first chunk
-  because clearing the screen would erase an upload in progress. It
-  works anywhere - over ssh, through tmux - and it is the only choice
-  when the terminal does not share this process's memory.
+  pending buffer. On resize, a multi-chunk upload clears text from
+  the home position with ED 0 so the incoming image survives. Both
+  transports keep the cursor at the image origin with `C=1` to prevent
+  scrolling at the bottom of the grid. Inline works over SSH and
+  through tmux, including when the terminal cannot share memory with
+  the game.
 
 Inline costs a compressed copy of every frame in terminal input, and
 photographic content barely compresses: a 640x360 camera frame measured
@@ -206,14 +208,16 @@ released during suspension and recreated on the next start, which also
 re-resolves changed transport options and environment. A final `kittyfb_stop()`
 releases retained storage whether or not the session was restarted.
 
-`kittyfb_stop()` joins the presenter thread, frees its buffers, and
-restores the terminal: it ends any pending synchronized update *first*
-(a truncated update would freeze the terminal), closes any half-written
-graphics escape with an ST, deletes the session's two image ids - and
-only those; deleting all images (`d=A`) would wipe images other programs
-placed - then shows the cursor, leaves the alternate screen, and restores
-termios and descriptor flags. Stop is safe to call twice, and the
-session can be started again afterwards.
+`kittyfb_stop()` cancels queued frames. A writer that has already sent
+part of a frame gets up to 200 ms after observing cancellation to finish
+the packet. This keeps a normal quit from truncating a graphics escape.
+If the terminal stalls, the restore sequence closes any unfinished
+escape and ends the pending update.
+
+Stop joins the presenter, frees the buffers, deletes the two session
+image IDs, shows the cursor, leaves the alternate screen and restores
+termios and descriptor flags. It is safe to call twice. The session can
+be started again afterwards.
 
 `kittyfb_emergency_restore()` is for fatal-signal handlers. It is
 async-signal-safe: no locks, no join. It fences the presenter thread
