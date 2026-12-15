@@ -1019,7 +1019,7 @@ test_pty_lifecycle(void)
     static char buffer[65536];
     size_t used;
     static const char restore_sequence[] =
-        "\x1b[?2026l\x1b\\"
+        "\x1b[?2026h"
         "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
         "\x1b_Ga=d,d=i,i=2,q=2\x1b\\"
         "\x1b[?2026l\x1b[?1003l\x1b[?25h\x1b[?1049l";
@@ -1073,12 +1073,17 @@ test_pty_lifecycle(void)
     CHECK(stats.frames_dropped == 0u);
     CHECK(stats.encode_failures == 0u);
 
-    /* Stop restores the terminal: synchronized update ended first, only
+    /* Stop restores the terminal: balanced synchronized update, only
      * this session's two image ids deleted, cursor and screen back. */
+    kittyfb_quiesce(&session);
+    kittyfb_quiesce(&session);
     kittyfb_stop(&session);
     used = 0u;
     CHECK(wait_for_bytes(master, buffer, sizeof(buffer), &used,
                          restore_sequence, strlen(restore_sequence)));
+    /* Neither a clean quiesce nor the normal restore may emit a stray
+     * terminator or disable an update which was never enabled. */
+    CHECK(starts_with(buffer, used, restore_sequence));
     CHECK(tcgetattr(slave, &restored) == 0);
     CHECK(same_termios(&original, &restored));
 

@@ -215,6 +215,8 @@ typedef struct kittyfb_session {
     /* prebuilt restore sequence for the async-signal path */
     char emergency[224];
     size_t emergency_length;
+    /* Ordinary writer only. Signal handlers always close a possible APC. */
+    bool incomplete_output;
 } kittyfb_session;
 
 void kittyfb_options_init(kittyfb_options *options);
