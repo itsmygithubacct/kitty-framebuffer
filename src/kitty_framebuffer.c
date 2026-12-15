@@ -477,6 +477,7 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
 {
     size_t offset = 0;
     int stalled_polls = 0;
+    bool previous = session->incomplete_output;
 
     while (offset < size) {
         if (__atomic_load_n(&session->presenter_disabled, __ATOMIC_ACQUIRE) ||
@@ -486,6 +487,10 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
         ssize_t count = write(session->output_fd, data + offset, size - offset);
         if (count > 0) {
             offset += (size_t)count;
+            /* A cancelled write only needs recovery if some bytes reached
+             * the terminal. A later control write must not hide an earlier
+             * partial graphics payload. */
+            session->incomplete_output = previous || offset < size;
             stalled_polls = 0;
             continue;
         }
@@ -1722,6 +1727,9 @@ kittyfb_transport kittyfb_active_transport(const kittyfb_session *session)
     return KITTYFB_TRANSPORT_SHM;
 }
 
+#define KITTYFB_RECOVERY_PREFIX "\x1b[?2026l\x1b\\"
+#define KITTYFB_NORMAL_PREFIX   "\x1b[?2026h"
+
 static bool build_emergency_sequence(kittyfb_session *session)
 {
     /* End the synchronized update FIRST: the presenter's packet begins
@@ -1734,7 +1742,7 @@ static bool build_emergency_sequence(kittyfb_session *session)
     int printed = snprintf(
         session->emergency,
         sizeof(session->emergency),
-        "\x1b[?2026l\x1b\\"
+        KITTYFB_RECOVERY_PREFIX
         "\x1b_Ga=d,d=i,i=%d,q=2\x1b\\"
         "\x1b_Ga=d,d=i,i=%d,q=2\x1b\\"
         "\x1b[?2026l%s%s%s",
@@ -1825,6 +1833,7 @@ int kittyfb_start(
         return -1;
     }
     set_geometry(session, &geometry);
+    session->incomplete_output = false;
     if (!build_emergency_sequence(session)) {
         errno = EOVERFLOW;
         return -1;
@@ -2038,7 +2047,21 @@ static void restore_process_state(kittyfb_session *session)
 
 static void restore_terminal(kittyfb_session *session)
 {
-    if (session->emergency_length > 0) {
+    /* With a complete stream, bracket the two image deletions with a
+     * balanced synchronized update. A bare ST or a second reset here is
+     * a protocol error in Kitty. Reuse the saved leave sequence so its
+     * original caller-owned storage need not remain live. */
+    const size_t recovery = sizeof KITTYFB_RECOVERY_PREFIX - 1u;
+    const size_t begin = sizeof KITTYFB_NORMAL_PREFIX - 1u;
+    char normal[sizeof session->emergency];
+    _Static_assert(sizeof KITTYFB_NORMAL_PREFIX <= sizeof KITTYFB_RECOVERY_PREFIX,
+                   "normal restore must fit the prebuilt restore buffer");
+    if (session->emergency_length >= recovery && !session->incomplete_output) {
+        size_t tail = session->emergency_length - recovery;
+        memcpy(normal, KITTYFB_NORMAL_PREFIX, begin);
+        memcpy(normal + begin, session->emergency + recovery, tail);
+        (void)write_all(session, normal, begin + tail);
+    } else if (session->emergency_length > 0) {
         (void)write_all(session, session->emergency,
                         session->emergency_length);
     }
@@ -2132,8 +2155,9 @@ void kittyfb_quiesce(kittyfb_session *session)
         return;
     }
     pthread_mutex_lock(&session->output_lock);
-    (void)write_all(session, close_open_escapes,
-                    sizeof close_open_escapes - 1u);
+    if (session->incomplete_output &&
+        write_all(session, close_open_escapes, sizeof close_open_escapes - 1u))
+        session->incomplete_output = false;
     pthread_mutex_unlock(&session->output_lock);
 }
 
@@ -2152,8 +2176,13 @@ void kittyfb_emergency_restore(kittyfb_session *session)
     /* write, tcsetattr, fcntl and sigaction are async-signal-safe; the
      * output descriptor is non-blocking, so nothing here can hang. */
     if (session->emergency_length > 0) {
-        (void)write(session->output_fd, session->emergency,
-                    session->emergency_length);
+        size_t sent = 0u;
+        while (sent < session->emergency_length) {
+            ssize_t count = write(session->output_fd, session->emergency + sent,
+                                  session->emergency_length - sent);
+            if (count > 0) sent += (size_t)count;
+            else if (count >= 0 || errno != EINTR) break;
+        }
     }
     if (session->termios_saved) {
         (void)tcsetattr(session->input_fd, TCSAFLUSH,
