@@ -3,7 +3,7 @@
 `kitty-framebuffer` is a small C11 library that presents RGBA framebuffers
 in a terminal through the [Kitty graphics
 protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). Hand it a
-frame; it gets to the terminal, wrapped in a DEC 2026 synchronized update.
+frame and it swaps the displayed image in a DEC 2026 synchronized update.
 
 Encoding and the terminal write run on a presenter thread with a
 newest-frame-wins pending slot, so a slow terminal connection costs
@@ -22,7 +22,11 @@ How the pixels travel is a choice, and it matters more than it sounds.
   of slots is built on. A frame costs a `memcpy` and a few dozen bytes of
   escape stream. Requires a local terminal sharing `/dev/shm`.
 - **Inline (`t=d,o=z`)** zlib-compresses the frame, strips the alpha
-  channel and base64-encodes the result into 4 KB graphics escapes. It
+  channel and base64-encodes the result into 4 KB graphics escapes.
+  Only the final chunk, cursor position and removal of the previous image
+  need synchronization. This keeps large uploads out of the terminal's
+  pending buffer. On resize the update starts before the first chunk
+  because clearing the screen would erase an upload in progress. It
   works anywhere - over ssh, through tmux - and it is the only choice
   when the terminal does not share this process's memory.
 
@@ -64,6 +68,8 @@ full 1080p frame is ~1.5 MB of escape stream per motion event.
 
 `kittyfb_present_damage()` edits the image already on screen in place, using
 kitty's `a=f` frame edits, so the wire cost follows what actually changed.
+Every chunk names the visible root frame with `r=1`. This keeps large patches
+visible even when the terminal selects the destination on the last chunk.
 
 ```c
 kittyfb_rect damage[2] = { {x0, y0, x1, y1}, ... };

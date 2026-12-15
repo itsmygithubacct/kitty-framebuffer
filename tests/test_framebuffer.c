@@ -531,6 +531,25 @@ test_packet_chunk_boundaries(void)
     CHECK(count_bytes(packet, length, "\x1b_Gm=1;", 7u) == 1u);
     CHECK(count_bytes(packet, length, "\x1b_Gm=0;", 7u) == 1u);
 
+    /* Only the last chunk can place an image. Keep the earlier chunks
+     * out of the terminal's bounded synchronized-update buffer. */
+    CHECK(starts_with(packet, length, header_more));
+    CHECK(count_bytes(packet, length, "\x1b[?2026h", 8u) == 1u);
+    CHECK(contains_str(packet, length, "\x1b[?2026h\x1b[1;1H\x1b_Gm=0;"));
+    CHECK(ends_with(packet, length, "\x1b_Ga=d,d=I,i=2,q=2\x1b\\\x1b[?2026l"));
+    CHECK(kittyfb_build_packet(
+              packet, length, payload, 10000u,
+              1, 2, 640, 400, "\x1b[1;1H", false) == 0u);
+
+    /* Clearing after the first chunk would erase the upload in progress. */
+    length = kittyfb_build_packet(
+        packet, sizeof(packet), payload, 10000u,
+        1, 2, 640, 400, "\x1b[3;5H", true);
+    CHECK(length > 0u);
+    CHECK(starts_with(packet, length, "\x1b[?2026h\x1b[2J\x1b[3;5H\x1b_Ga=T,"));
+    CHECK(count_bytes(packet, length, "\x1b[?2026h", 8u) == 1u);
+    CHECK(count_bytes(packet, length, "\x1b[?2026l", 8u) == 1u);
+
     /* Insufficient capacity is reported, never overrun. */
     CHECK(kittyfb_build_packet(
               packet, 512u, payload, 4096u,
@@ -1915,7 +1934,8 @@ test_pty_damage_patches_in_place(void)
     CHECK(wire_has(buffer, patch_used, "s=12"));
     CHECK(wire_has(buffer, patch_used, "v=8"));
     /* Wrapped, so the screen never shows a half-applied edit. */
-    CHECK(wire_has(buffer, patch_used, "\x1b[?2026h"));
+    static const char start[] = "\x1b[?2026h\0\x1b_Ga=f,";
+    CHECK(find_bytes(buffer, patch_used, start, sizeof(start) - 1u) == 0u);
     /* And nothing was transmitted as a new image. */
     CHECK(!wire_has(buffer, patch_used, "a=T"));
 
@@ -1926,7 +1946,7 @@ test_pty_damage_patches_in_place(void)
     kittyfb_get_stats(&session, &stats);
     CHECK(stats.damage_presents == 1u);
     CHECK(stats.damage_fallbacks == 0u);
-    CHECK(stats.damage_bytes > 0u);
+    CHECK(stats.damage_bytes == patch_used);
 
     kittyfb_stop(&session);
     (void)close(master);
@@ -1934,8 +1954,8 @@ test_pty_damage_patches_in_place(void)
     return true;
 }
 
-/* Kitty requires every continuation chunk of animation frame data to repeat
- * a=f and the image id.  A one-chunk edit cannot catch that wire bug. */
+/* Kitty uses the final chunk to select the animation frame. If r=1
+ * disappears halfway through a patch, a hidden frame can be appended. */
 static bool
 test_pty_damage_multichunk_protocol(void)
 {
@@ -1968,9 +1988,11 @@ test_pty_damage_multichunk_protocol(void)
 
     CHECK(wire_has(buffer, used, "a=f,i=1,r=1,X=1"));
     CHECK(wire_has(buffer, used, "s=40,v=32,m=1;"));
-    CHECK(count_bytes(buffer, used, "\x1b_Ga=f,i=1",
-                      strlen("\x1b_Ga=f,i=1")) >= 2u);
-    CHECK(wire_has(buffer, used, "\x1b_Ga=f,i=1,q=2,m=0;"));
+    const char prefix[] = "\x1b_Ga=f,i=1,r=1,";
+    size_t chunks = count_bytes(buffer, used, "\x1b_G", 3u);
+    CHECK(chunks >= 2u);
+    CHECK(count_bytes(buffer, used, prefix, sizeof(prefix) - 1u) == chunks);
+    CHECK(wire_has(buffer, used, "\x1b_Ga=f,i=1,r=1,q=2,m=0;"));
     CHECK(!wire_has(buffer, used, "\x1b_Gm="));
 
     kittyfb_stop(&session);

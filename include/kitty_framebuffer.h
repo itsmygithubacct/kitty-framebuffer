@@ -4,9 +4,9 @@
 /*
  * A C11/POSIX terminal framebuffer presenter for the Kitty graphics
  * protocol.  Applications hand it RGBA frames; the library strips them to
- * RGB, zlib-compresses, base64-encodes and pushes them down the terminal
- * connection inside DEC 2026 synchronized updates, alternating between two
- * image ids so the screen never shows a half-decoded or blank frame.
+ * RGB, zlib-compresses and base64-encodes them for inline transmission.
+ * DEC 2026 synchronized updates switch between two image ids so the
+ * screen never shows a half-decoded or blank frame.
  *
  * Encoding runs on a presenter thread with a newest-frame-wins pending
  * slot: a slow terminal costs dropped frames, never a stalled caller.

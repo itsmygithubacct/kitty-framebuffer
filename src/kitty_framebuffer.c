@@ -6,8 +6,8 @@
  * are used alternately: the new frame is transmitted and placed under one
  * id, then the previous frame's id is deleted.  Retransmitting a single
  * id would flicker - the terminal drops the old placement (blank screen)
- * before the replacement finishes decoding.  Each frame is additionally
- * wrapped in a DEC 2026 synchronized update so it applies atomically.
+ * before the replacement finishes decoding.  DEC 2026 synchronized updates
+ * keep the final placement and deletion atomic.
  *
  * Compression + base64 + the terminal write run on a presenter thread so
  * a slow-to-encode frame overlaps the caller's next frame instead of
@@ -268,18 +268,6 @@ size_t kittyfb_build_packet(
         return 0;
     }
 
-    printed = snprintf(
-        at,
-        remaining,
-        "\x1b[?2026h%s%s",
-        clear_first ? "\x1b[2J" : "",
-        origin);
-    if (printed < 0 || (size_t)printed >= remaining) {
-        return 0;
-    }
-    at += printed;
-    remaining -= (size_t)printed;
-
     size_t offset = 0;
     bool first = true;
     while (offset < payload_length) {
@@ -288,6 +276,23 @@ size_t kittyfb_build_packet(
             count = KITTYFB_CHUNK_SIZE;
         }
         int more = offset + count < payload_length ? 1 : 0;
+        /* Kitty places a=T on the last chunk. Hold only the visible
+         * swap in synchronized mode so large uploads cannot exhaust
+         * older terminals' pending buffers. A resize must clear first:
+         * ED 2 would discard an image already being transmitted. */
+        if (clear_first ? first : !more) {
+            printed = snprintf(
+                at,
+                remaining,
+                "\x1b[?2026h%s%s",
+                clear_first ? "\x1b[2J" : "",
+                origin);
+            if (printed < 0 || (size_t)printed >= remaining) {
+                return 0;
+            }
+            at += printed;
+            remaining -= (size_t)printed;
+        }
         if (first) {
             printed = snprintf(
                 at,
@@ -1580,9 +1585,8 @@ kittyfb_transport kittyfb_active_transport(const kittyfb_session *session)
 
 static bool build_emergency_sequence(kittyfb_session *session)
 {
-    /* End the synchronized update FIRST: the presenter's packet begins
-     * with ?2026h, and a signal that truncated the packet before its
-     * closing ?2026l would leave the terminal frozen, swallowing the
+    /* End the synchronized update FIRST: a signal after ?2026h but
+     * before ?2026l could leave the terminal frozen, swallowing the
      * rest of this restore.  The ST then closes any half-written APC,
      * and the second ?2026l covers the case where the first one was
      * consumed as APC payload.  Deletes target only this session's two
@@ -2176,8 +2180,9 @@ static bool write_damage_rect(
         session->z_buffer, (size_t)z_length, session->b64_buffer);
 
     /* Build a rect into one contiguous write rather than issuing three
-     * syscalls per 4 KiB chunk.  The protocol requires every continuation
-     * of animation frame data to repeat both a=f and the image id. */
+     * syscalls per 4 KiB chunk. Keep r=1 through the final chunk so
+     * Kitty edits the visible root frame instead of appending a frame
+     * to an animation that is never played. */
     {
         size_t chunk_count =
             (encoded_length - 1u) / KITTYFB_CHUNK_SIZE + 1u;
@@ -2217,7 +2222,7 @@ static bool write_damage_rect(
                 first = false;
             } else {
                 printed = snprintf(
-                    at, remaining, "\x1b_Ga=f,i=%d,q=2,m=%d;",
+                    at, remaining, "\x1b_Ga=f,i=%d,r=1,q=2,m=%d;",
                     image_id, more);
             }
             if (printed < 0 || (size_t)printed >= remaining) {
@@ -2382,14 +2387,17 @@ bool kittyfb_present_damage(
     }
     pthread_mutex_unlock(&session->frame_lock);
 
-    /* One synchronized update around every patch, so the screen never
-     * shows a half-applied edit. */
-    ok = write_all(session, "\x1b[?2026h", 8u);
+    /* Group all edits in one update. Kitty 0.32 can lose the first
+     * graphics command if it spans reads while the pending buffer is
+     * empty. A NUL seeds that buffer without moving or drawing anything. */
+    static const char begin[] = "\x1b[?2026h\0";
+    static const char end[] = "\x1b[?2026l";
+    ok = write_all(session, begin, sizeof(begin) - 1u);
     for (size_t i = 0u; i < usable && ok; i++) {
         ok = write_damage_rect(session, rgba, width, &clamped[i], image_id,
                                &bytes);
     }
-    if (!write_all(session, "\x1b[?2026l", 8u)) {
+    if (!write_all(session, end, sizeof(end) - 1u)) {
         session->incomplete_output = true;
         ok = false;
     }
@@ -2400,7 +2408,8 @@ bool kittyfb_present_damage(
         session->stats.damage_presents++;
         /* Include the DEC synchronized-update begin/end around the graphics
          * packets: this counter describes all bytes emitted by the patch. */
-        session->stats.damage_bytes += bytes + 16u;
+        session->stats.damage_bytes +=
+            bytes + (sizeof(begin) - 1u) + (sizeof(end) - 1u);
     } else if (!__atomic_load_n(&session->write_cancel, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&session->presenter_disabled,
                                 __ATOMIC_ACQUIRE)) {
