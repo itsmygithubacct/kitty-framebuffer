@@ -6,8 +6,11 @@
  * are used alternately: the new frame is transmitted and placed under one
  * id, then the previous frame's id is deleted.  Retransmitting a single
  * id would flicker - the terminal drops the old placement (blank screen)
- * before the replacement finishes decoding.  Each frame is additionally
- * wrapped in a DEC 2026 synchronized update so it applies atomically.
+ * before the replacement finishes decoding.  DEC 2026 synchronized updates
+ * keep the final placement and deletion atomic. Both transports specify
+ * C=1. The terminal must leave the cursor where the frame starts so a
+ * placement at the grid edge cannot scroll the image away from its
+ * reported mouse origin.
  *
  * Compression + base64 + the terminal write run on a presenter thread so
  * a slow-to-encode frame overlaps the caller's next frame instead of
@@ -68,6 +71,7 @@
 /* A stalled non-blocking write polls in 50 ms slices; give up after this
  * many consecutive slices without progress. */
 #define KITTYFB_WRITE_STALL_LIMIT 40
+#define KITTYFB_DRAIN_MS 200
 
 static const char BASE64_TABLE[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -268,18 +272,6 @@ size_t kittyfb_build_packet(
         return 0;
     }
 
-    printed = snprintf(
-        at,
-        remaining,
-        "\x1b[?2026h%s%s",
-        clear_first ? "\x1b[2J" : "",
-        origin);
-    if (printed < 0 || (size_t)printed >= remaining) {
-        return 0;
-    }
-    at += printed;
-    remaining -= (size_t)printed;
-
     size_t offset = 0;
     bool first = true;
     while (offset < payload_length) {
@@ -288,11 +280,28 @@ size_t kittyfb_build_packet(
             count = KITTYFB_CHUNK_SIZE;
         }
         int more = offset + count < payload_length ? 1 : 0;
+        /* Only the final chunk places the image. On resize, ED 2 would
+         * discard an upload in progress. Home + ED 0 clears stale text
+         * without removing that upload. The targeted delete below retires
+         * the old placement in the same bounded update. */
+        if (!more) {
+            const char *clear = "";
+            if (clear_first) {
+                clear = first ? "\x1b[2J" : "\x1b[H\x1b[0J";
+            }
+            printed = snprintf(
+                at, remaining, "\x1b[?2026h%s%s", clear, origin);
+            if (printed < 0 || (size_t)printed >= remaining) {
+                return 0;
+            }
+            at += printed;
+            remaining -= (size_t)printed;
+        }
         if (first) {
             printed = snprintf(
                 at,
                 remaining,
-                "\x1b_Ga=T,f=24,i=%d,q=2,o=z,s=%d,v=%d,z=-1073741825,m=%d;",
+                "\x1b_Ga=T,f=24,i=%d,q=2,C=1,o=z,s=%d,v=%d,z=-1073741825,m=%d;",
                 new_id,
                 width,
                 height,
@@ -377,7 +386,7 @@ size_t kittyfb_build_shm_packet(
     printed = snprintf(
         at,
         remaining,
-        "\x1b_Ga=T,f=32,i=%d,q=2,t=s,s=%d,v=%d,z=-1073741825;%.*s\x1b\\",
+        "\x1b_Ga=T,f=32,i=%d,q=2,C=1,t=s,s=%d,v=%d,z=-1073741825;%.*s\x1b\\",
         new_id,
         width,
         height,
@@ -478,11 +487,26 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
     size_t offset = 0;
     int stalled_polls = 0;
     bool previous = session->incomplete_output;
+    int64_t drain_until = 0;
 
     while (offset < size) {
-        if (__atomic_load_n(&session->presenter_disabled, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&session->write_cancel, __ATOMIC_ACQUIRE)) {
+        int poll_ms = 50;
+        if (__atomic_load_n(&session->presenter_disabled, __ATOMIC_ACQUIRE)) {
             return false;
+        }
+        if (__atomic_load_n(&session->write_cancel, __ATOMIC_ACQUIRE)) {
+            /* During an orderly shutdown, give a responsive reader time
+             * to finish a packet already on the wire. Closing a partial
+             * base64 chunk with ST alone causes a terminal parse error.
+             * A slow reader cannot extend this deadline with small writes. */
+            struct timespec now;
+            if (offset == 0 || clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                return false;
+            }
+            int64_t ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000L;
+            if (drain_until == 0) drain_until = ms + KITTYFB_DRAIN_MS;
+            if (ms >= drain_until) return false;
+            if (drain_until - ms < poll_ms) poll_ms = (int)(drain_until - ms);
         }
         ssize_t count = write(session->output_fd, data + offset, size - offset);
         if (count > 0) {
@@ -503,7 +527,7 @@ static bool write_all(kittyfb_session *session, const char *data, size_t size)
                 return false;
             }
             struct pollfd descriptor = { session->output_fd, POLLOUT, 0 };
-            int ready = poll(&descriptor, 1u, 50);
+            int ready = poll(&descriptor, 1u, poll_ms);
             if (ready < 0 && errno == EINTR) {
                 /* Return to the outer loop so cancellation/fencing and the
                  * bounded stall counter are observed under signal traffic. */
@@ -1732,9 +1756,8 @@ kittyfb_transport kittyfb_active_transport(const kittyfb_session *session)
 
 static bool build_emergency_sequence(kittyfb_session *session)
 {
-    /* End the synchronized update FIRST: the presenter's packet begins
-     * with ?2026h, and a signal that truncated the packet before its
-     * closing ?2026l would leave the terminal frozen, swallowing the
+    /* End any synchronized update first. A signal between ?2026h
+     * and ?2026l could leave the terminal frozen, swallowing the
      * rest of this restore.  The ST then closes any half-written APC,
      * and the second ?2026l covers the case where the first one was
      * consumed as APC payload.  Deletes target only this session's two

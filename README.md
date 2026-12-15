@@ -26,8 +26,13 @@ at first boot.
 - Patches only changed rectangles (`a=f` frame edits) and, on the Kilix kitty
   fork, composes scrolled viewports in place, falling back to a full present
   whenever that is cheaper or required.
-- Wraps every frame in a DEC 2026 synchronized update and alternates two image
-  ids, so the screen never shows a blank or half-decoded state.
+- Alternates two image IDs and synchronizes the final placement and deletion.
+  Inline uploads send all but the last chunk before the swap. On resize
+  a multi-chunk upload clears text from the home position with ED 0 so
+  the incoming image survives. Both transports use `C=1` to keep the
+  origin aligned with mouse input at the bottom of the grid.
+- Gives a partly written packet up to 200 ms to finish when the writer
+  sees an orderly shutdown request. Emergency restore remains immediate.
 - Restores the terminal on stop, on suspend and, async-signal-safely, from a
   fatal-signal handler.
 - Needs a C11 compiler, POSIX, pthreads and zlib.

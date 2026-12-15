@@ -93,11 +93,11 @@ bool kittyfb_derive_geometry(
     kittyfb_geometry *out);
 
 /*
- * Assemble one complete presentation packet: synchronized-update begin,
- * optional clear, cursor move, the payload as chunked a=T,f=24,o=z
- * graphics escapes under new_id, a targeted delete of old_id, and the
- * synchronized-update end.  Returns the packet length, or 0 when the
- * capacity is insufficient or an argument is invalid.
+ * Assemble chunked a=T,f=24,o=z graphics escapes under new_id and a
+ * targeted delete of old_id. A synchronized update groups any requested
+ * clear, the cursor move, the final chunk and the delete, including on
+ * resize. Returns the packet length, or 0 when the capacity is
+ * insufficient or an argument is invalid.
  */
 size_t kittyfb_build_packet(
     char *output,

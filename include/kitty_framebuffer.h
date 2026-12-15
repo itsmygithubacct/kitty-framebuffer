@@ -4,9 +4,9 @@
 /*
  * A C11/POSIX terminal framebuffer presenter for the Kitty graphics
  * protocol.  Applications hand it RGBA frames; the library strips them to
- * RGB, zlib-compresses, base64-encodes and pushes them down the terminal
- * connection inside DEC 2026 synchronized updates, alternating between two
- * image ids so the screen never shows a half-decoded or blank frame.
+ * RGB, zlib-compresses and base64-encodes them for inline transmission.
+ * DEC 2026 synchronized updates switch between two image ids so the
+ * screen never shows a half-decoded or blank frame.
  *
  * Encoding runs on a presenter thread with a newest-frame-wins pending
  * slot: a slow terminal costs dropped frames, never a stalled caller.
@@ -518,8 +518,9 @@ int kittyfb_reap_orphans(void);
 void kittyfb_suspend(kittyfb_session *session);
 
 /*
- * Join the presenter and close whatever escape it may have left open,
- * without restoring the terminal: end a pending synchronized update and
+ * Join the presenter without restoring the terminal. An orderly stop
+ * gives a partially written packet up to 200 ms to finish once the
+ * writer observes cancellation. If necessary, end a pending update and
  * terminate a half-written graphics APC, under the same lock frame writes
  * use.  The alternate screen, images, cursor and termios are untouched.
  *
